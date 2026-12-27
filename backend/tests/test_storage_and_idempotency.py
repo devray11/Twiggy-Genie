@@ -129,6 +129,7 @@ def test_request_ids_and_audit_owner_isolation() -> None:
 def test_allowed_origins_parsing(monkeypatch) -> None:
     monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
     assert app_module._parse_allowed_origins(None) == [
+        "https://twiggy-genie-devray11.vercel.app",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
@@ -138,7 +139,11 @@ def test_allowed_origins_parsing(monkeypatch) -> None:
     )
     assert app_module._parse_allowed_origins(
         os.getenv("ALLOWED_ORIGINS")
-    ) == ["https://one.example", "https://two.example"]
+    ) == [
+        "https://twiggy-genie-devray11.vercel.app",
+        "https://one.example",
+        "https://two.example",
+    ]
     with pytest.raises(ValueError, match="must not contain"):
         app_module._parse_allowed_origins("*")
 

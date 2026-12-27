@@ -36,6 +36,13 @@ python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 The health endpoint is `http://127.0.0.1:8000/health`.
+The backend allows the deployed frontend origin and localhost Vite origins by
+default. On Render, set `ALLOWED_ORIGINS` to a comma-separated list such as
+`https://twiggy-genie-devray11.vercel.app,http://localhost:5173,http://127.0.0.1:5173`
+to explicitly allow the deployed frontend and both local development origins.
+The deployed frontend origin remains allowed even if it is omitted from this
+setting; when the setting is provided, localhost origins must be included if
+they are needed.
 
 Run the MCP server over stdio:
 

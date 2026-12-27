@@ -74,7 +74,9 @@ except ImportError:
     )
 
 
+PRODUCTION_ALLOWED_ORIGIN = "https://twiggy-genie-devray11.vercel.app"
 DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = (
+    PRODUCTION_ALLOWED_ORIGIN,
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 )
@@ -86,17 +88,10 @@ def _parse_allowed_origins(value: str | None) -> list[str]:
     origins = [origin.strip() for origin in value.split(",") if origin.strip()]
     if "*" in origins:
         raise ValueError("ALLOWED_ORIGINS must not contain '*'")
-    return origins
+    return list(dict.fromkeys([PRODUCTION_ALLOWED_ORIGIN, *origins]))
 
 
 app: FastAPI = FastAPI(title="Twiggy Genie API")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_parse_allowed_origins(os.getenv("ALLOWED_ORIGINS")),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 SHIELDED_RESTAURANTS = build_shielded_restaurants(RESTAURANTS)
 ORDERS_BY_ID: dict[str, dict[str, Any]] = {}
@@ -126,6 +121,15 @@ async def request_context_middleware(request: Request, call_next):
         )
     )
     return response
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_parse_allowed_origins(os.getenv("ALLOWED_ORIGINS")),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
 
 
 def get_user_scope(
