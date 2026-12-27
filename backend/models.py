@@ -28,6 +28,8 @@ class Dish(BaseModel):
     price: int
     prep_minutes: int
     rating: float
+    description: str = ""
+    injection_flags: list[str] = Field(default_factory=list)
 
 
 class UserProfile(BaseModel):
@@ -35,6 +37,8 @@ class UserProfile(BaseModel):
     allergens: list[str] = Field(default_factory=list)
     city: str = "Bengaluru"
     budget: int | None = None
+    max_eta_minutes: int | None = None
+    spice_min: int | None = None
     lat: float | None = None
     lng: float | None = None
 

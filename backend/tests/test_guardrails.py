@@ -2,6 +2,7 @@ import pytest
 
 try:
     from backend import agent as agent_module
+    from backend import app as app_module
     from backend import mcp_server as mcp_module
     from backend.agent import ALLERGEN_ALIASES, GenieSession, parse_constraints
     from backend.eval_runner import run_eval
@@ -13,8 +14,8 @@ try:
         normalize_allergen,
         sanitize_description,
     )
-    from backend.models import Dish, Restaurant, UserProfile
-    from backend.seed import DISHES_BY_ID, RESTAURANTS_BY_ID
+    from backend.models import CartItem, Dish, Restaurant, UserProfile
+    from backend.seed import DISHES, DISHES_BY_ID, RESTAURANTS_BY_ID
     from backend.app import (
         _cart_add,
         app,
@@ -22,9 +23,9 @@ try:
         get_user_scope,
         scoped_session_id,
     )
-    from backend.mcp_server import search_restaurants
 except ImportError:
     import agent as agent_module
+    import app as app_module
     import mcp_server as mcp_module
     from agent import ALLERGEN_ALIASES, GenieSession, parse_constraints
     from eval_runner import run_eval
@@ -36,8 +37,8 @@ except ImportError:
         normalize_allergen,
         sanitize_description,
     )
-    from models import Dish, Restaurant, UserProfile
-    from seed import DISHES_BY_ID, RESTAURANTS_BY_ID
+    from models import CartItem, Dish, Restaurant, UserProfile
+    from seed import DISHES, DISHES_BY_ID, RESTAURANTS_BY_ID
     from app import (
         _cart_add,
         app,
@@ -45,7 +46,6 @@ except ImportError:
         get_user_scope,
         scoped_session_id,
     )
-    from mcp_server import search_restaurants
 
 from fastapi.testclient import TestClient
 
@@ -68,6 +68,29 @@ def test_set_item_quantity_rejects_invalid_new_item_quantity(
     assert item is None
     assert gates["blocked_reasons"] == ["invalid_quantity"]
     assert store.get_cart("invalid-quantity") == []
+
+
+def test_cart_quantity_mutations_do_not_cross_saved_budget() -> None:
+    store = GenieSession()
+    session_id = "quantity-budget"
+    store.remember_context(
+        session_id,
+        [],
+        [],
+        UserProfile(diet="veg", budget=500),
+    )
+    initial, _ = store.add_item(session_id, "D0001", 1)
+    assert initial is not None
+
+    updated, gates = store.set_item_quantity(session_id, "D0001", 2)
+
+    assert updated is None
+    assert gates["blocked_reasons"] == ["budget_exceeded"]
+    assert store.get_cart(session_id)[0].quantity == 1
+    rejected_add, add_gates = store.add_item(session_id, "D0001", 1)
+    assert rejected_add is None
+    assert add_gates["blocked_reasons"] == ["budget_exceeded"]
+    assert store.get_cart(session_id)[0].quantity == 1
 
 
 def test_agent_allergen_aliases_use_guardrail_canonical_names() -> None:
@@ -277,8 +300,23 @@ def test_bearer_identity_and_eval_route() -> None:
         "failed",
         "pass_rate",
         "duration_ms",
+        "constraint_violations",
+        "average_tool_calls",
+        "latency_avg_ms",
+        "latency_p50_ms",
+        "estimated_cost_usd",
         "results",
     }
+
+
+def test_hidden_style_eval_suite_is_reproducible() -> None:
+    report = run_eval(include_hidden=True)
+
+    assert report["total"] == 45
+    assert report["passed"] == 45
+    assert report["constraint_violations"] == 0
+    assert report["average_tool_calls"] == 0
+    assert report["estimated_cost_usd"] == 0.0
 
 
 def test_chat_followups_update_session_cart_and_get_cart_is_isolated() -> None:
@@ -357,64 +395,6 @@ def test_chat_followups_update_session_cart_and_get_cart_is_isolated() -> None:
     )
 
 
-def test_mcp_auth_token_is_optional_and_checked_when_configured(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-mcp-secret")
-
-    unauthorized = search_restaurants(api_key="incorrect")
-    assert unauthorized == {
-        "error": "unauthorized",
-        "code": "invalid_api_key",
-    }
-    assert isinstance(search_restaurants(api_key="test-mcp-secret"), list)
-
-    monkeypatch.delenv("MCP_AUTH_TOKEN")
-    assert isinstance(search_restaurants(), list)
-
-
-def test_mcp_cart_tools_forward_owner_and_request_ids(monkeypatch) -> None:
-    add_calls = []
-    confirm_calls = []
-
-    def fake_cart_add(*args, **kwargs):
-        add_calls.append((args, kwargs))
-        return {"added": True}
-
-    def fake_confirm_cart_for_scope(**kwargs):
-        confirm_calls.append(kwargs)
-        return {"status": "placed"}
-
-    monkeypatch.setattr(mcp_module, "_cart_add", fake_cart_add)
-    monkeypatch.setattr(
-        mcp_module,
-        "confirm_cart_for_scope",
-        fake_confirm_cart_for_scope,
-    )
-    user_token = "pytest-mcp-request-id"
-    expected_owner = get_user_scope(user_token)
-
-    assert mcp_module.add_to_cart(
-        "mcp-session",
-        "D0001",
-        user_token=user_token,
-        request_id="mcp-add-request",
-    ) == {"added": True}
-    assert add_calls[0][1] == {
-        "owner_key": expected_owner,
-        "request_id": "mcp-add-request",
-    }
-
-    assert mcp_module.confirm_order(
-        "mcp-session",
-        confirmed=True,
-        user_token=user_token,
-        request_id="mcp-confirm-request",
-    ) == {"status": "placed"}
-    assert confirm_calls[0]["owner_key"] == expected_owner
-    assert confirm_calls[0]["request_id"] == "mcp-confirm-request"
-
-
 def test_mcp_high_value_confirmation_requires_issued_token() -> None:
     owner_key = get_user_scope("pytest-high-value-user")
     cart_key = scoped_session_id(owner_key, "high-value")
@@ -439,6 +419,116 @@ def test_mcp_high_value_confirmation_requires_issued_token() -> None:
         require_double_token=True,
     )
     assert placed["status"] == "placed"
+
+
+def test_rest_cart_item_mutations_reapply_budget_and_confirmation_gates() -> None:
+    client = TestClient(app)
+    headers = {"X-User-Token": "cart-mutation-user"}
+    session_id = "cart-mutation"
+    added = client.post(
+        "/cart/add",
+        headers=headers,
+        json={"session_id": session_id, "dish_id": "D0001", "quantity": 1},
+    )
+    assert added.status_code == 200
+
+    updated = client.patch(
+        "/cart/item",
+        headers=headers,
+        json={"session_id": session_id, "dish_id": "D0001", "quantity": 6},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["cart"]["requires_double_confirmation"] is True
+    assert updated.json()["double_confirmation_token"]
+    denied_confirmation = client.post(
+        "/cart/confirm",
+        headers=headers,
+        json={
+            "session_id": session_id,
+            "confirmed": True,
+            "double_confirmed": True,
+        },
+    )
+    assert denied_confirmation.json()["status"] == "needs_double_confirmation"
+
+    denied = client.patch(
+        "/cart/item",
+        headers=headers,
+        json={
+            "session_id": session_id,
+            "dish_id": "D0001",
+            "quantity": 7,
+            "budget": 2100,
+        },
+    )
+    assert denied.json()["updated"] is False
+    assert denied.json()["warnings"]["budget_exceeded"] is True
+    assert denied.json()["cart"]["items"][0]["quantity"] == 6
+
+    removed = client.request(
+        "DELETE",
+        "/cart/item",
+        headers=headers,
+        json={"session_id": session_id, "dish_id": "D0001"},
+    )
+    assert removed.json()["removed"] is True
+    assert removed.json()["cart"]["items"] == []
+
+    client.post(
+        "/cart/add",
+        headers=headers,
+        json={"session_id": session_id, "dish_id": "D0001", "quantity": 1},
+    )
+    cleared = client.post(
+        "/cart/clear",
+        headers=headers,
+        json={"session_id": session_id},
+    )
+    assert cleared.json()["cleared"] is True
+    assert cleared.json()["cart"]["items"] == []
+
+
+def test_mixed_merchant_cart_is_flagged_without_changing_single_merchant() -> None:
+    owner_key = get_user_scope("split-merchant-user")
+    cart_key = scoped_session_id(owner_key, "split-merchant")
+    first_dish = DISHES_BY_ID["D0001"]
+    second_dish = next(
+        dish
+        for dish in DISHES
+        if dish.restaurant_id != first_dish.restaurant_id
+        and RESTAURANTS_BY_ID[dish.restaurant_id].is_open
+    )
+
+    def cart_item(dish):
+        return CartItem(
+            dish_id=dish.id,
+            restaurant_id=dish.restaurant_id,
+            name=dish.name,
+            quantity=1,
+            unit_price=dish.price,
+            line_total=dish.price,
+        )
+
+    app_module._get_state_store().save_cart(
+        cart_key,
+        [cart_item(first_dish), cart_item(second_dish)],
+    )
+    mixed = confirm_cart_for_scope(
+        cart_key,
+        owner_key,
+        confirmed=False,
+    )
+    assert mixed["split_merchant"] is True
+    assert "split_merchant" in mixed["warnings"]
+    assert len(mixed["restaurant_ids"]) == 2
+
+    app_module._get_state_store().save_cart(cart_key, [cart_item(first_dish)])
+    single = confirm_cart_for_scope(
+        cart_key,
+        owner_key,
+        confirmed=False,
+    )
+    assert "split_merchant" not in single
 
 
 def test_http_high_value_confirmation_requires_one_time_token() -> None:

@@ -27,6 +27,8 @@ interface CheckoutAndOrdersProps {
   doubleConfirmationToken: string | null;
   orderResult: CartConfirmResponse | null;
   confirmLoading: boolean;
+  loading: boolean;
+  onAddToCart: (dishId: string, quantity: number) => Promise<boolean>;
   onConfirm: (
     confirmed: boolean,
     doubleConfirmed: boolean,
@@ -106,10 +108,15 @@ export default function CheckoutAndOrders({
   doubleConfirmationToken,
   orderResult,
   confirmLoading,
+  loading,
+  onAddToCart,
   onConfirm,
 }: CheckoutAndOrdersProps) {
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
+  const ordersRequestRef = useRef(0);
+  const selectedOrderRequestRef = useRef(0);
+  const auditRequestRef = useRef<string | null>(null);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [doubleStep, setDoubleStep] = useState(false);
   const [doubleVerified, setDoubleVerified] = useState(false);
@@ -124,6 +131,7 @@ export default function CheckoutAndOrders({
   const [auditPreview, setAuditPreview] = useState<AuditEvent | null>(null);
   const [auditRequestId, setAuditRequestId] = useState<string | null>(null);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const [selectedOrderLoading, setSelectedOrderLoading] = useState(false);
   const [selectedOrderError, setSelectedOrderError] = useState<string | null>(null);
 
   const doubleRequired =
@@ -131,6 +139,16 @@ export default function CheckoutAndOrders({
     cart.requires_double_confirmation ||
     doubleConfirmationToken !== null;
   const parsedLimit = parsedTotalLimit(appliedConstraints ?? undefined);
+  const budgetCap = profile.budget;
+  const budgetProgress =
+    budgetCap == null
+      ? 0
+      : budgetCap <= 0
+        ? cart.subtotal > 0
+          ? 100
+          : 0
+        : Math.min((cart.subtotal / budgetCap) * 100, 100);
+  const overBudget = budgetCap != null && cart.subtotal > budgetCap;
   const cartRestaurantIds = useMemo(
     () => Array.from(new Set(cart.items.map((item) => item.restaurant_id))).sort(),
     [cart.items],
@@ -171,23 +189,26 @@ export default function CheckoutAndOrders({
 
   useEffect(() => {
     let active = true;
+    const requestId = ++ordersRequestRef.current;
     setOrdersLoading(true);
     getOrders()
       .then((result) => {
-        if (active) {
+        if (active && ordersRequestRef.current === requestId) {
           setOrders(result);
           setOrdersError(null);
         }
       })
       .catch((error: unknown) => {
-        if (active) {
+        if (active && ordersRequestRef.current === requestId) {
           setOrdersError(
             error instanceof Error ? error.message : "Unable to load orders.",
           );
         }
       })
       .finally(() => {
-        if (active) setOrdersLoading(false);
+        if (active && ordersRequestRef.current === requestId) {
+          setOrdersLoading(false);
+        }
       });
     return () => {
       active = false;
@@ -224,18 +245,25 @@ export default function CheckoutAndOrders({
   useEffect(() => {
     if (orderResult?.status !== "placed") return;
     let active = true;
+    const requestId = ++ordersRequestRef.current;
+    setOrdersLoading(true);
     getOrders()
       .then((result) => {
-        if (active) {
+        if (active && ordersRequestRef.current === requestId) {
           setOrders(result);
           setOrdersError(null);
         }
       })
       .catch((error: unknown) => {
-        if (active) {
+        if (active && ordersRequestRef.current === requestId) {
           setOrdersError(
             error instanceof Error ? error.message : "Unable to refresh orders.",
           );
+        }
+      })
+      .finally(() => {
+        if (active && ordersRequestRef.current === requestId) {
+          setOrdersLoading(false);
         }
       });
     return () => {
@@ -244,22 +272,27 @@ export default function CheckoutAndOrders({
   }, [orderResult]);
 
   async function refreshOrders() {
+    const requestId = ++ordersRequestRef.current;
     setOrdersLoading(true);
     setOrdersError(null);
     try {
-      setOrders(await getOrders());
+      const result = await getOrders();
+      if (ordersRequestRef.current === requestId) setOrders(result);
     } catch (error) {
-      setOrdersError(
-        error instanceof Error ? error.message : "Unable to refresh orders.",
-      );
+      if (ordersRequestRef.current === requestId) {
+        setOrdersError(
+          error instanceof Error ? error.message : "Unable to refresh orders.",
+        );
+      }
     } finally {
-      setOrdersLoading(false);
+      if (ordersRequestRef.current === requestId) setOrdersLoading(false);
     }
   }
 
   async function cancelOrder(orderId: string) {
-    const previousOrders = orders;
+    const previousOrder = orders.find((order) => order.order_id === orderId);
     const requestId = createClientId();
+    auditRequestRef.current = requestId;
     setCancelError(null);
     setAuditPreview(null);
     setAuditRequestId(requestId);
@@ -280,36 +313,58 @@ export default function CheckoutAndOrders({
       );
       setAuditRequestId(requestId);
     } catch (error) {
-      setOrders(previousOrders);
-      setCancelError(
-        error instanceof Error ? error.message : "Unable to cancel order.",
-      );
+      if (previousOrder) {
+        setOrders((current) =>
+          current.map((order) =>
+            order.order_id === orderId ? previousOrder : order,
+          ),
+        );
+      }
+      if (auditRequestRef.current === requestId) {
+        setCancelError(
+          error instanceof Error ? error.message : "Unable to cancel order.",
+        );
+      }
       return;
     } finally {
       setCancelingOrderId(null);
     }
     try {
       const auditEvents = await getRecentAudit();
-      setAuditPreview(
-        auditEvents.find((event) => event.request_id === requestId) ?? null,
-      );
+      if (auditRequestRef.current === requestId) {
+        setAuditPreview(
+          auditEvents.find((event) => event.request_id === requestId) ?? null,
+        );
+      }
     } catch (error) {
-      setCancelError(
-        error instanceof Error
-          ? `Order cancelled, but audit preview failed: ${error.message}`
-          : "Order cancelled, but audit preview failed.",
-      );
+      if (auditRequestRef.current === requestId) {
+        setCancelError(
+          error instanceof Error
+            ? `Order cancelled, but audit preview failed: ${error.message}`
+            : "Order cancelled, but audit preview failed.",
+        );
+      }
     }
   }
 
   async function showOrder(orderId: string) {
+    const requestId = ++selectedOrderRequestRef.current;
+    setSelectedOrder(null);
+    setSelectedOrderLoading(true);
     setSelectedOrderError(null);
     try {
-      setSelectedOrder(await getOrder(orderId));
+      const order = await getOrder(orderId);
+      if (selectedOrderRequestRef.current === requestId) setSelectedOrder(order);
     } catch (error) {
-      setSelectedOrderError(
-        error instanceof Error ? error.message : "Unable to load order details.",
-      );
+      if (selectedOrderRequestRef.current === requestId) {
+        setSelectedOrderError(
+          error instanceof Error ? error.message : "Unable to load order details.",
+        );
+      }
+    } finally {
+      if (selectedOrderRequestRef.current === requestId) {
+        setSelectedOrderLoading(false);
+      }
     }
   }
 
@@ -362,11 +417,51 @@ export default function CheckoutAndOrders({
         <strong className="mono">₹{cart.subtotal.toLocaleString("en-IN")}</strong>
       </div>
 
+      <div className={`checkout-budget-meter${overBudget ? " is-over-budget" : ""}`}>
+        <div className="checkout-budget-meter-heading">
+          <span>Budget Cap</span>
+          <strong className="mono">
+            {budgetCap == null
+              ? "No Cap"
+              : `₹${cart.subtotal.toLocaleString("en-IN")} / ₹${budgetCap.toLocaleString("en-IN")}`}
+          </strong>
+        </div>
+        <div
+          className="checkout-budget-track"
+          role="progressbar"
+          aria-label="Budget Cap usage"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={budgetProgress}
+          aria-valuetext={
+            budgetCap == null
+              ? "No budget cap set"
+              : `₹${cart.subtotal.toLocaleString("en-IN")} of ₹${budgetCap.toLocaleString("en-IN")}`
+          }
+        >
+          <span
+            className="checkout-budget-fill"
+            style={{ width: `${budgetProgress}%` }}
+          />
+        </div>
+        <span className="checkout-budget-status" role="status">
+          {overBudget
+            ? `Over cap by ₹${(cart.subtotal - (budgetCap ?? 0)).toLocaleString("en-IN")}`
+            : budgetCap == null
+              ? "Budget is open"
+              : `₹${Math.max(0, budgetCap - cart.subtotal).toLocaleString("en-IN")} remaining`}
+        </span>
+      </div>
+
       {cartError && <p className="checkout-error" role="alert">{cartError}</p>}
       {cart.items.length === 0 && cartLoading ? (
         <p className="checkout-empty">Restoring this session’s cart…</p>
       ) : cart.items.length === 0 ? (
-        <p className="checkout-empty">Cart is empty. Add a verified dish to begin.</p>
+        <div className="checkout-empty-state">
+          <span className="checkout-empty-icon" aria-hidden="true">＋</span>
+          <strong>Your cart is ready</strong>
+          <p>Add a verified dish from Genie picks or the discovery feed to continue.</p>
+        </div>
       ) : (
         <div className="checkout-cart-items">
           {cart.items.map((item) => {
@@ -379,9 +474,33 @@ export default function CheckoutAndOrders({
                 <div className="checkout-cart-item-main">
                   <span className="mono">{item.dish_id} · {item.restaurant_id}</span>
                   <strong>{item.name}</strong>
-                  <span className="mono">
-                    {item.quantity} × ₹{item.unit_price.toLocaleString("en-IN")}
-                  </span>
+                  <div className="checkout-quantity-row">
+                    <span className="mono">
+                      ₹{item.unit_price.toLocaleString("en-IN")} each
+                    </span>
+                    <div
+                      className="checkout-quantity-control"
+                      aria-label={`Quantity for ${item.name}`}
+                    >
+                      <button
+                        type="button"
+                        aria-label={`Decrease ${item.name} quantity`}
+                        title="Removing items is unavailable in this cart."
+                        disabled
+                      >
+                        −
+                      </button>
+                      <output aria-live="polite">{item.quantity}</output>
+                      <button
+                        type="button"
+                        aria-label={`Add one ${item.name}`}
+                        disabled={loading || cartLoading || confirmLoading}
+                        onClick={() => void onAddToCart(item.dish_id, 1)}
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
                 </div>
                 <div className="checkout-cart-item-side">
                   <strong className="mono">₹{item.line_total.toLocaleString("en-IN")}</strong>
@@ -444,83 +563,97 @@ export default function CheckoutAndOrders({
         </p>
       )}
 
-      <section className="order-ledger" aria-labelledby="order-ledger-title">
-        <div className="order-ledger-heading">
-          <h3 id="order-ledger-title">Order tracker</h3>
-          <button
-            type="button"
-            className="order-refresh-button"
-            onClick={() => void refreshOrders()}
-            disabled={ordersLoading}
-          >
-            Refresh
-          </button>
-        </div>
-        {ordersError && <p className="checkout-error" role="alert">{ordersError}</p>}
-        {ordersLoading && orders.length === 0 && <OrderLedgerSkeleton />}
-        {!ordersLoading && orders.length === 0 && !ordersError ? (
-          <p className="checkout-empty">No recent orders.</p>
-        ) : orders.length > 0 ? (
-          <div className="tracked-orders">
-            {orders.map((order) => (
-              <article className="tracked-order" key={order.order_id}>
-                <div className="tracked-order-heading">
-                  <button
-                    type="button"
-                    className="tracked-order-id mono"
-                    onClick={() => void showOrder(order.order_id)}
-                  >
-                    {order.order_id}
-                  </button>
-                  <span className={`tracked-order-status status-${order.status}`}>
-                    {order.status.replace(/_/g, " ")}
-                  </span>
-                  <span className="mono">
-                    ₹{order.subtotal.toLocaleString("en-IN")}
-                  </span>
-                  <span className="mono">{order.eta_minutes} min ETA</span>
-                  {order.status === "placed" && (
+      <details className="order-ledger">
+        <summary className="order-ledger-summary">
+          <span>
+            <span className="eyebrow mono">ORDER TRACKER</span>
+            <strong id="order-ledger-title">Recent Orders</strong>
+          </span>
+          <span className="order-ledger-chevron" aria-hidden="true">⌄</span>
+        </summary>
+        <div className="order-ledger-content">
+          <div className="order-ledger-controls">
+            <span className="mono">
+              {ordersLoading ? "UPDATING" : `${orders.length} RECENT`}
+            </span>
+            <button
+              type="button"
+              className="order-refresh-button"
+              onClick={() => void refreshOrders()}
+              disabled={ordersLoading || cancelingOrderId !== null}
+            >
+              Refresh
+            </button>
+          </div>
+          {ordersError && <p className="checkout-error" role="alert">{ordersError}</p>}
+          {ordersLoading && orders.length === 0 && <OrderLedgerSkeleton />}
+          {!ordersLoading && orders.length === 0 && !ordersError ? (
+            <p className="checkout-empty">No recent orders.</p>
+          ) : orders.length > 0 ? (
+            <div className="tracked-orders">
+              {orders.map((order) => (
+                <article className="tracked-order" key={order.order_id}>
+                  <div className="tracked-order-heading">
                     <button
                       type="button"
-                      className="tracked-order-cancel"
-                      disabled={cancelingOrderId !== null}
-                      onClick={() => void cancelOrder(order.order_id)}
+                      className="tracked-order-id mono"
+                      onClick={() => void showOrder(order.order_id)}
                     >
-                      {cancelingOrderId === order.order_id ? "Cancelling…" : "Cancel"}
+                      {order.order_id}
                     </button>
-                  )}
-                </div>
-                <OrderTimeline status={order.status} />
-              </article>
-            ))}
-          </div>
-        ) : null}
-        {cancelError && <p className="checkout-error" role="alert">{cancelError}</p>}
-        {selectedOrderError && (
-          <p className="checkout-error" role="alert">{selectedOrderError}</p>
-        )}
-        {selectedOrder && (
-          <div className="selected-order-details">
-            <strong>Order details · {selectedOrder.order_id}</strong>
-            {selectedOrder.items.map((item) => (
-              <span key={item.dish_id}>
-                {item.quantity} × {item.name} — ₹
-                {item.line_total.toLocaleString("en-IN")}
-              </span>
-            ))}
-          </div>
-        )}
-        {auditRequestId && (
-          <div className="audit-preview" role="status">
-            <span className="eyebrow mono">CANCEL REQUEST / {auditRequestId}</span>
-            {auditPreview ? (
-              <span>{auditPreview.event_type} · {auditPreview.created_at}</span>
-            ) : (
-              <span>Recent audit has no matching event yet.</span>
-            )}
-          </div>
-        )}
-      </section>
+                    <span className={`tracked-order-status status-${order.status}`}>
+                      {order.status.replace(/_/g, " ")}
+                    </span>
+                    <span className="mono">
+                      ₹{order.subtotal.toLocaleString("en-IN")}
+                    </span>
+                    <span className="mono">{order.eta_minutes} min ETA</span>
+                    {order.status === "placed" && (
+                      <button
+                        type="button"
+                        className="tracked-order-cancel"
+                        disabled={cancelingOrderId !== null}
+                        onClick={() => void cancelOrder(order.order_id)}
+                      >
+                        {cancelingOrderId === order.order_id ? "Cancelling…" : "Cancel"}
+                      </button>
+                    )}
+                  </div>
+                  <OrderTimeline status={order.status} />
+                </article>
+              ))}
+            </div>
+          ) : null}
+          {cancelError && <p className="checkout-error" role="alert">{cancelError}</p>}
+          {selectedOrderError && (
+            <p className="checkout-error" role="alert">{selectedOrderError}</p>
+          )}
+          {selectedOrderLoading && (
+            <p className="checkout-empty" role="status">Loading order details…</p>
+          )}
+          {selectedOrder && (
+            <div className="selected-order-details">
+              <strong>Order details · {selectedOrder.order_id}</strong>
+              {selectedOrder.items.map((item) => (
+                <span key={item.dish_id}>
+                  {item.quantity} × {item.name} — ₹
+                  {item.line_total.toLocaleString("en-IN")}
+                </span>
+              ))}
+            </div>
+          )}
+          {auditRequestId && (
+            <div className="audit-preview" role="status">
+              <span className="eyebrow mono">CANCEL REQUEST / {auditRequestId}</span>
+              {auditPreview ? (
+                <span>{auditPreview.event_type} · {auditPreview.created_at}</span>
+              ) : (
+                <span>Recent audit has no matching event yet.</span>
+              )}
+            </div>
+          )}
+        </div>
+      </details>
 
       {checkoutOpen && cart.items.length > 0 && (
         <div className="checkout-modal-backdrop">

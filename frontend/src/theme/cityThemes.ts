@@ -20,12 +20,16 @@ export interface CityTheme {
   tagline: string;
 }
 
+function cityWash(accent: string): string {
+  return `linear-gradient(90deg, ${accent} 0%, ${accent} 56%, #FFFFFF 100%)`;
+}
+
 export const CITY_THEMES: Record<CityName, CityTheme> = {
   Bengaluru: {
     accent: "#7C3AED",
     accentSoft: "#EDE9FE",
     surfaceTint: "#DCFCE7",
-    heroGradient: "linear-gradient(112deg, #312E81, #7C3AED, #DCFCE7)",
+    heroGradient: cityWash("#7C3AED"),
     badgeInk: "#FFFFFF",
     displayFont: '"Fraunces", Georgia, serif',
     mood: "garden-tech",
@@ -35,7 +39,7 @@ export const CITY_THEMES: Record<CityName, CityTheme> = {
     accent: "#F97316",
     accentSoft: "#FFF1E8",
     surfaceTint: "#FEF3C7",
-    heroGradient: "linear-gradient(112deg, #0EA5E9, #F97316, #FEF3C7)",
+    heroGradient: cityWash("#F97316"),
     badgeInk: "#FFFFFF",
     displayFont: '"Fraunces", Georgia, serif',
     mood: "coastal-energy",
@@ -45,7 +49,7 @@ export const CITY_THEMES: Record<CityName, CityTheme> = {
     accent: "#DC2626",
     accentSoft: "#FEE2E2",
     surfaceTint: "#FFF7ED",
-    heroGradient: "linear-gradient(112deg, #991B1B, #DC2626, #FDBA74)",
+    heroGradient: cityWash("#DC2626"),
     badgeInk: "#FFFFFF",
     displayFont: '"Fraunces", Georgia, serif',
     mood: "royal-warmth",
@@ -55,7 +59,7 @@ export const CITY_THEMES: Record<CityName, CityTheme> = {
     accent: "#B45309",
     accentSoft: "#FEF3C7",
     surfaceTint: "#FEF3C7",
-    heroGradient: "linear-gradient(112deg, #78350F, #B45309, #D1FAE5)",
+    heroGradient: cityWash("#B45309"),
     badgeInk: "#FFFFFF",
     displayFont: '"Fraunces", Georgia, serif',
     mood: "heritage-spice",
@@ -65,7 +69,7 @@ export const CITY_THEMES: Record<CityName, CityTheme> = {
     accent: "#0F766E",
     accentSoft: "#CCFBF1",
     surfaceTint: "#ECFEFF",
-    heroGradient: "linear-gradient(112deg, #134E4A, #0F766E, #FEF3C7)",
+    heroGradient: cityWash("#0F766E"),
     badgeInk: "#FFFFFF",
     displayFont: '"Fraunces", Georgia, serif',
     mood: "coastal-classic",
@@ -75,7 +79,7 @@ export const CITY_THEMES: Record<CityName, CityTheme> = {
     accent: "#4F46E5",
     accentSoft: "#E0E7FF",
     surfaceTint: "#F8FAFC",
-    heroGradient: "linear-gradient(112deg, #312E81, #4F46E5, #FCE7F3)",
+    heroGradient: cityWash("#4F46E5"),
     badgeInk: "#FFFFFF",
     displayFont: '"Fraunces", Georgia, serif',
     mood: "youthful-hills",
@@ -95,24 +99,18 @@ function normalizeTheme(value: unknown, fallback: CityTheme): CityTheme {
   if (!isRecord(value)) return fallback;
 
   const palette = value.accent_palette;
-  const gradient = value.ambient_gradient;
   const validPalette =
     Array.isArray(palette) && palette.length >= 3 && palette.every(isHexColor);
-  const validGradient =
-    Array.isArray(gradient) && gradient.length >= 3 && gradient.every(isHexColor);
+  const accent = validPalette ? palette[0] : fallback.accent;
 
   return {
     ...fallback,
     ...(validPalette
       ? {
-          accent: palette[0],
-          accentSoft: `color-mix(in srgb, ${palette[0]} 12%, white)`,
+          accent,
+          accentSoft: `color-mix(in srgb, ${accent} 12%, white)`,
           surfaceTint: palette[2],
-        }
-      : {}),
-    ...(validGradient
-      ? {
-          heroGradient: `linear-gradient(112deg, ${gradient.slice(0, 3).join(", ")})`,
+          heroGradient: cityWash(accent),
         }
       : {}),
     ...(typeof value.hero_mood === "string"

@@ -4,10 +4,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 try:
+    from backend import app as app_module
     from backend.ai_concierge import rerank_candidates_with_telemetry
     from backend.app import app
     from backend.models import UserProfile
 except ImportError:
+    import app as app_module
     from ai_concierge import rerank_candidates_with_telemetry
     from app import app
     from models import UserProfile
@@ -95,10 +97,12 @@ def test_reranker_deterministic_fallback_without_key(monkeypatch) -> None:
     assert telemetry["fallback_reason"]
 
 
-def test_reranker_fallback_when_openai_fails(monkeypatch) -> None:
+def test_reranker_fallback_when_openai_fails(monkeypatch, caplog) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    attempts = []
 
     def fail(request, timeout):
+        attempts.append(timeout)
         raise TimeoutError("mocked timeout")
 
     monkeypatch.setattr(
@@ -117,6 +121,8 @@ def test_reranker_fallback_when_openai_fails(monkeypatch) -> None:
     assert [item["dish_id"] for item in ordered] == ["D2", "D1"]
     assert telemetry["mode"] == "deterministic_fallback"
     assert telemetry["fallback_reason"] == "TimeoutError"
+    assert attempts == [2, 2]
+    assert "failed after 2 attempts" in caplog.text
 
 
 def test_chat_stream_frames_and_cart_scope(monkeypatch) -> None:
@@ -138,22 +144,26 @@ def test_chat_stream_frames_and_cart_scope(monkeypatch) -> None:
     events = _parse_sse(stream.text)
     assert [name for name, _ in events] == [
         "stage",
+        "reply",
+        "stage",
         "stage",
         "stage",
         "stage",
         "final",
     ]
-    assert [data["stage"] for _, data in events[:-1]] == [
+    assert [data["stage"] for name, data in events[:-1] if name == "stage"] == [
+        "started",
         "filtering",
         "shielding",
         "reranking",
         "gate_check",
     ]
     final_payload = events[-1][1]
-    assert events[0][1]["constraints"] == final_payload["applied_constraints"]
-    assert final_payload["status"] == regular.json()["status"]
-    assert final_payload["cart"] == regular.json()["cart"]
-    assert final_payload["tradeoff_summary"] == regular.json()["tradeoff_summary"]
+    assert events[0][1] == {"stage": "started", "status": "processing"}
+    regular_payload = regular.json()
+    final_payload["ai_telemetry"].pop("latency_ms", None)
+    regular_payload["ai_telemetry"].pop("latency_ms", None)
+    assert final_payload == regular_payload
     assert set(final_payload["candidates"][0]) >= {"dish_id", "restaurant_id"}
 
 
@@ -217,3 +227,30 @@ def test_r007_and_high_value_behavior_match_across_chat_routes(monkeypatch) -> N
     assert stream_final["double_confirmation_token"]
     assert regular.json()["double_confirmation_token"]
     assert stream_final["cart"]["requires_double_confirmation"] is True
+
+
+def test_chat_stream_final_event_preserves_exact_chat_payload(monkeypatch) -> None:
+    expected = {
+        "status": "pending_confirmation",
+        "reply": "Please confirm.",
+        "applied_constraints": {"diet": "veg"},
+        "shielded_injections": [],
+        "candidates": [],
+        "blocked_items": [],
+        "safe_swaps": [],
+        "cart": {
+            "items": [],
+            "subtotal": 0,
+            "requires_confirmation": True,
+            "requires_double_confirmation": False,
+        },
+        "ai_telemetry": {"mode": "fixture"},
+    }
+    monkeypatch.setattr(app_module, "chat", lambda payload, request: expected)
+
+    response = TestClient(app_module.app).post(
+        "/chat/stream",
+        json={"session_id": "stream-parity", "profile": {}},
+    )
+
+    assert _parse_sse(response.text)[-1][1] == expected

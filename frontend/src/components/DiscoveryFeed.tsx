@@ -1,6 +1,7 @@
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type Dispatch,
   type SetStateAction,
@@ -14,6 +15,7 @@ import {
   RestaurantCardSkeleton,
 } from "./Skeletons";
 import MediaConstraintModal from "./MediaConstraintModal";
+import { formatLabel } from "../formatters";
 
 type SortBy = "rating" | "eta";
 type SortDirection = "ascending" | "descending";
@@ -40,10 +42,10 @@ const CITY_CENTERS: Record<string, [number, number]> = {
 };
 
 const ETA_FILTERS = [
-  { label: "ANY ETA", max: null },
-  { label: "≤30 MIN", max: 30 },
-  { label: "≤45 MIN", max: 45 },
-  { label: "≤60 MIN", max: 60 },
+  { label: "Any ETA", max: null },
+  { label: "≤30 Min", max: 30 },
+  { label: "≤45 Min", max: 45 },
+  { label: "≤60 Min", max: 60 },
 ] as const;
 
 function toRadians(degrees: number): number {
@@ -119,6 +121,9 @@ function VenueCard({
   onAddToCart: (dishId: string, quantity: number) => void;
 }) {
   const [showDiff, setShowDiff] = useState(false);
+  const [showAllDishes, setShowAllDishes] = useState(false);
+  const viewAllButtonRef = useRef<HTMLButtonElement>(null);
+  const closeDishesButtonRef = useRef<HTMLButtonElement>(null);
   const safeDescription =
     restaurant.safe_description ||
     (restaurant.injection_flags.length > 0
@@ -136,16 +141,32 @@ function VenueCard({
       : best;
   }, null);
 
+  useEffect(() => {
+    if (!showAllDishes) return;
+    closeDishesButtonRef.current?.focus();
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setShowAllDishes(false);
+        viewAllButtonRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [showAllDishes]);
+
+  function closeAllDishes() {
+    setShowAllDishes(false);
+    viewAllButtonRef.current?.focus();
+  }
+
   return (
+    <>
     <article className="discovery-venue-card">
       <div className="venue-card-heading">
         <div className="venue-title">
           <span className="venue-id mono">{restaurant.id}</span>
           <h3>{restaurant.name}</h3>
-          <span className="venue-cuisine">{restaurant.cuisine}</span>
-        </div>
-        <div className="venue-rating mono" aria-label={`${restaurant.rating.toFixed(1)} out of 5`}>
-          <span aria-hidden="true">★</span> {restaurant.rating.toFixed(1)}
+          <span className="venue-cuisine">{formatLabel(restaurant.cuisine)}</span>
         </div>
       </div>
 
@@ -154,7 +175,7 @@ function VenueCard({
         {hasShield && (
           <div className="venue-shield-review">
             <span className="venue-shield-badge">
-              <span aria-hidden="true">✓</span> SHIELDED DESCRIPTION
+              <span aria-hidden="true">✓</span> Shielded Description
             </span>
             <span className="venue-shield-caption">Prompt injection stripped</span>
             <button
@@ -163,7 +184,7 @@ function VenueCard({
               aria-expanded={showDiff}
               onClick={() => setShowDiff((current) => !current)}
             >
-              {showDiff ? "Hide raw vs. sanitized diff" : "Inspect raw vs. sanitized"}
+              {showDiff ? "Hide Raw vs. Sanitized Diff" : "Inspect Raw vs. Sanitized"}
             </button>
           </div>
         )}
@@ -196,23 +217,38 @@ function VenueCard({
       )}
 
       <div className="venue-meta">
-        <span className={restaurant.is_open ? "venue-open-state" : "venue-closed-state"}>
-          {restaurant.is_open ? "OPEN NOW" : "CLOSED"}
+        <span className="venue-meta-rating" aria-label={`${restaurant.rating.toFixed(1)} out of 5`}>
+          <span aria-hidden="true">★</span> {restaurant.rating.toFixed(1)}
         </span>
-        <span>{restaurant.price_band} · PRICE BAND</span>
         {bestEta ? (
-          <span className="venue-eta-split">
-            FASTEST {bestEta.prep_minutes}m prep + {bestEta.transit_minutes}m transit
+          <span className="venue-meta-eta">
+            {bestEta.prep_minutes != null && bestEta.transit_minutes != null
+              ? `${bestEta.prep_minutes}m prep + ${bestEta.transit_minutes}m transit`
+              : `${bestEta.eta_minutes}m ETA`}
           </span>
         ) : (
-          <span className="venue-eta-split">ETA unavailable</span>
+          <span className="venue-meta-eta">ETA unavailable</span>
         )}
+        <span className="venue-meta-price">
+          {formatLabel(String(restaurant.price_band))} Price Band
+        </span>
       </div>
 
       <div className="venue-menu">
         <div className="venue-menu-heading">
           <span className="mono">SAFE MENU PICKS</span>
-          <span className="mono">{dishes.length} MATCHES</span>
+          {dishes.length > 2 ? (
+            <button
+              ref={viewAllButtonRef}
+              className="venue-view-all"
+              type="button"
+              onClick={() => setShowAllDishes(true)}
+            >
+              View All Dishes ({dishes.length})
+            </button>
+          ) : (
+            <span className="mono">{dishes.length} MATCHES</span>
+          )}
         </div>
         {menuLoading ? (
           <div className="venue-dish-skeletons">
@@ -241,6 +277,51 @@ function VenueCard({
         )}
       </div>
     </article>
+    {showAllDishes && (
+      <div
+        className="venue-dishes-backdrop"
+        role="presentation"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) closeAllDishes();
+        }}
+      >
+        <section
+          className="venue-dishes-drawer"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={`venue-dishes-title-${restaurant.id}`}
+        >
+          <header className="venue-dishes-drawer-heading">
+            <div>
+              <p className="eyebrow mono">{restaurant.name}</p>
+              <h2 id={`venue-dishes-title-${restaurant.id}`}>All Dishes</h2>
+            </div>
+            <button
+              ref={closeDishesButtonRef}
+              type="button"
+              className="venue-dishes-close"
+              aria-label="Close all dishes"
+              onClick={closeAllDishes}
+            >
+              ×
+            </button>
+          </header>
+          <div className="venue-dishes-drawer-list">
+            {dishes.map((dish) => (
+              <DishCard
+                key={dish.id}
+                dish={dish}
+                compact
+                loading={loading}
+                onAddToCart={onAddToCart}
+                budgetCap={profile.budget}
+              />
+            ))}
+          </div>
+        </section>
+      </div>
+    )}
+    </>
   );
 }
 
@@ -449,7 +530,7 @@ export default function DiscoveryFeed({
                   aria-pressed={activeCuisine === cuisine}
                   onClick={() => setActiveCuisine(cuisine)}
                 >
-                  {cuisine}
+                  {formatLabel(cuisine)}
                 </button>
               ))}
             </div>
@@ -458,14 +539,14 @@ export default function DiscoveryFeed({
 
         <div className="discovery-toolbar">
           <div className="discovery-sort-controls" aria-label="Sort venues">
-            <span className="mono">SORT</span>
+            <span className="mono">Sort</span>
             <button
               type="button"
               className={sortBy === "rating" ? "is-active" : ""}
               aria-pressed={sortBy === "rating"}
               onClick={() => chooseSort("rating")}
             >
-              Rating {sortBy === "rating" ? (sortDirection === "descending" ? "↓" : "↑") : ""}
+              {formatLabel("Rating")} {sortBy === "rating" ? (sortDirection === "descending" ? "↓" : "↑") : ""}
             </button>
             <button
               type="button"
@@ -473,12 +554,12 @@ export default function DiscoveryFeed({
               aria-pressed={sortBy === "eta"}
               onClick={() => chooseSort("eta")}
             >
-              ETA {sortBy === "eta" ? (sortDirection === "ascending" ? "↑" : "↓") : ""}
+              Delivery ETA {sortBy === "eta" ? (sortDirection === "ascending" ? "↓" : "↑") : ""}
             </button>
           </div>
 
           <label className="discovery-eta-filter">
-            <span className="mono">DELIVERY ETA</span>
+            <span className="mono">Delivery ETA</span>
             <select
               aria-label="Maximum delivery ETA"
               value={maxEta ?? ""}
@@ -493,7 +574,7 @@ export default function DiscoveryFeed({
               ))}
               {maxEta != null &&
                 !ETA_FILTERS.some((filter) => filter.max === maxEta) && (
-                  <option value={maxEta}>≤{maxEta} MIN · PHOTO</option>
+                  <option value={maxEta}>≤{maxEta} Min · Photo</option>
                 )}
             </select>
           </label>
@@ -505,7 +586,7 @@ export default function DiscoveryFeed({
             onClick={() => setOpenNow((current) => !current)}
           >
             <span className="open-now-dot" />
-            Open now
+            Open Now
           </button>
           <span className="profile-cap-chip">
             Budget Cap{" "}

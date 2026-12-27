@@ -13,6 +13,7 @@ import {
   type CityTheme,
 } from "../theme/cityThemes";
 import { RenderWakeBanner } from "./Skeletons";
+import { formatLabel } from "../formatters";
 
 const DIETS = ["veg", "jain", "egg", "nonveg"];
 const ALLERGENS = [
@@ -29,6 +30,8 @@ interface CityHeroBannerProps {
   profile: UserProfile;
   setProfile: Dispatch<SetStateAction<UserProfile>>;
   themes: Record<CityName, CityTheme>;
+  cartCount: number;
+  onCartClick: () => void;
   onNewSession: () => void;
   health: HealthResponse | null;
   healthLoading: boolean;
@@ -41,6 +44,8 @@ export default function CityHeroBanner({
   profile,
   setProfile,
   themes,
+  cartCount,
+  onCartClick,
   onNewSession,
   health,
   healthLoading,
@@ -58,7 +63,9 @@ export default function CityHeroBanner({
     ? "CHECKING API"
     : isHealthy
       ? `${health.restaurants.toLocaleString("en-IN")} venues · ${health.dishes.toLocaleString("en-IN")} dishes`
-      : "API UNREACHABLE";
+      : healthError?.startsWith("API configuration error:")
+        ? "API CONFIG ERROR"
+        : "API CONNECTION FAILED";
 
   useLayoutEffect(() => {
     const updateIndicator = () => {
@@ -91,6 +98,7 @@ export default function CityHeroBanner({
   } as CSSProperties;
 
   return (
+    <>
     <header className="top-bar city-header">
       <div className="masthead-row">
         <a className="brand-lockup" href="/" aria-label="Twiggy Genie home">
@@ -101,12 +109,21 @@ export default function CityHeroBanner({
           className={`api-health${isHealthy ? " is-healthy" : healthLoading ? " is-loading" : " is-unreachable"}`}
           role="status"
           aria-live="polite"
+          aria-label={healthError ?? healthLabel}
           title={healthError ?? undefined}
         >
           <span className="health-dot" aria-hidden="true" />
           <span className="health-label mono">{healthLabel}</span>
         </div>
         <div className="top-bar-actions">
+          <button
+            className="cart-button"
+            type="button"
+            onClick={onCartClick}
+            aria-label={`Open cart, ${cartCount} ${cartCount === 1 ? "item" : "items"}`}
+          >
+            Cart <span className="cart-count-badge">{cartCount}</span>
+          </button>
           <button
             className="new-session-button"
             type="button"
@@ -126,12 +143,7 @@ export default function CityHeroBanner({
         </div>
       </div>
 
-      <section className="city-hero" aria-label={`${city} food guide`}>
-        <div className="hero-copy">
-          <span className="hero-kicker mono">{theme.mood} / CITY EDITION</span>
-          <h1>{city}, on the menu.</h1>
-          <p>{theme.tagline}</p>
-        </div>
+      <div className="profile-controls" aria-label="Order profile">
         <div
           className="city-selector"
           role="tablist"
@@ -159,11 +171,8 @@ export default function CityHeroBanner({
             </button>
           ))}
         </div>
-      </section>
-
-      <div className="profile-controls" aria-label="Order profile">
         <fieldset className="control-group diet-control">
-          <legend className="control-label mono">DIETARY</legend>
+          <legend className="control-label mono">Dietary</legend>
           <div className="segmented-control">
             {DIETS.map((diet) => (
               <button
@@ -173,14 +182,14 @@ export default function CityHeroBanner({
                 aria-pressed={profile.diet === diet}
                 onClick={() => setProfile((current) => ({ ...current, diet }))}
               >
-                {diet}
+                {formatLabel(diet)}
               </button>
             ))}
           </div>
         </fieldset>
 
         <fieldset className="control-group allergen-control">
-          <legend className="control-label mono">ALLERGENS TO AVOID</legend>
+          <legend className="control-label mono">Safety</legend>
           <div className="allergen-chips">
             {ALLERGENS.map((allergen) => {
               const active = profile.allergens.includes(allergen);
@@ -193,7 +202,7 @@ export default function CityHeroBanner({
                   aria-label={`Avoid ${allergen.replace("_", " ")}`}
                   onClick={() => toggleAllergen(allergen)}
                 >
-                  {allergen.replace("_", " ")}
+                  {formatLabel(allergen)}
                 </button>
               );
             })}
@@ -201,7 +210,7 @@ export default function CityHeroBanner({
         </fieldset>
 
         <label className="control-group budget-control">
-          <span className="control-label mono">BUDGET CAP</span>
+          <span className="control-label mono">Budget Cap</span>
           <span className="budget-input">
             <span aria-hidden="true">₹</span>
             <input
@@ -226,7 +235,15 @@ export default function CityHeroBanner({
           </span>
         </label>
       </div>
-      <RenderWakeBanner healthLoading={healthLoading} />
     </header>
+    <section className="city-hero" aria-label={`${city} food guide`}>
+      <div className="hero-copy">
+        <span className="hero-kicker mono">{formatLabel(theme.mood)} / City Edition</span>
+        <h1>{city}, on the menu.</h1>
+        <p>{theme.tagline}</p>
+      </div>
+    </section>
+    <RenderWakeBanner healthLoading={healthLoading} />
+    </>
   );
 }

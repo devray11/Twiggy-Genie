@@ -1,17 +1,23 @@
 import json
+import logging
 import os
 import time
 import urllib.request
 from typing import Any
 
 try:
+    from .external_api import post_json
     from .guardrails import is_dish_allowed
     from .models import UserProfile
     from .seed import DISHES_BY_ID
 except ImportError:
+    from external_api import post_json
     from guardrails import is_dish_allowed
     from models import UserProfile
     from seed import DISHES_BY_ID
+
+
+logger = logging.getLogger("twiggy.ai_concierge")
 
 
 def _deterministic_order(
@@ -98,8 +104,11 @@ def rerank_candidates_with_telemetry(
             },
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=3) as response:
-            response_data = json.loads(response.read().decode("utf-8"))
+        response_data = post_json(
+            request,
+            operation="OpenAI candidate reranking",
+            open_url=urllib.request.urlopen,
+        )
 
         content = response_data["choices"][0]["message"]["content"]
         ordered_ids = json.loads(content)
@@ -136,6 +145,10 @@ def rerank_candidates_with_telemetry(
         }
     except Exception as exc:
         elapsed = round((time.perf_counter() - started) * 1000, 2)
+        logger.warning(
+            "OpenAI candidate reranking failed; using deterministic order: %s",
+            exc,
+        )
         base_telemetry.update(
             {
                 "latency_ms": elapsed,

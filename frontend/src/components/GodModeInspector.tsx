@@ -52,6 +52,8 @@ export default function GodModeInspector({
 }: GodModeInspectorProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [activeTab, setActiveTab] = useState("baseline");
   const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
   const [evalLoading, setEvalLoading] = useState(false);
@@ -68,28 +70,44 @@ export default function GodModeInspector({
   const [replayError, setReplayError] = useState<string | null>(null);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     returnFocusRef.current = document.activeElement as HTMLElement | null;
     closeRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       returnFocusRef.current?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
+    let active = true;
     setAuditLoading(true);
+    setAuditError(null);
     getRecentAudit(20)
-      .then(setAuditEvents)
-      .catch(() => setAuditEvents([]))
-      .finally(() => setAuditLoading(false));
+      .then((events) => {
+        if (active) setAuditEvents(events);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setAuditError(
+            error instanceof Error ? error.message : "Unable to load audit events.",
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setAuditLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [open, replayResponse, redReport]);
 
   async function runEval() {
@@ -261,7 +279,8 @@ export default function GodModeInspector({
               })}
             </div>
             <h3 className="god-subtitle">Recent user audit</h3>
-            {auditLoading ? <p className="eval-empty">Loading scoped audit…</p> : auditEvents.length === 0 ? <p className="eval-empty">No audit events for this session scope.</p> : (
+            {auditError && <p className="eval-error" role="alert">{auditError}</p>}
+            {auditLoading ? <p className="eval-empty">Loading scoped audit…</p> : !auditError && auditEvents.length === 0 ? <p className="eval-empty">No audit events for this session scope.</p> : !auditError && (
               <div className="god-audit">{auditEvents.slice(0, 12).map((event) => <article key={event.id}><div><strong>{event.event_type}</strong><code>{event.request_id ?? "no request id"}</code></div><time className="mono">{new Date(event.created_at).toLocaleTimeString()}</time></article>)}</div>
             )}
           </section>

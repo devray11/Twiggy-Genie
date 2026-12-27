@@ -1,4 +1,7 @@
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,6 +26,23 @@ def isolate_app_store(tmp_path, monkeypatch):
     store.close()
 
 
+def test_app_import_does_not_initialize_sqlite(tmp_path) -> None:
+    db_path = tmp_path / "deferred.db"
+    env = os.environ.copy()
+    env["DB_PATH"] = str(db_path)
+    repository_root = Path(__file__).resolve().parents[2]
+
+    subprocess.run(
+        [sys.executable, "-c", "import backend.app"],
+        cwd=repository_root,
+        env=env,
+        check=True,
+        timeout=10,
+    )
+
+    assert not db_path.exists()
+
+
 def test_order_and_cart_persistence_survive_fresh_store(tmp_path) -> None:
     db_path = str(tmp_path / "persistence.db")
     first = StateStore(db_path)
@@ -45,6 +65,65 @@ def test_order_and_cart_persistence_survive_fresh_store(tmp_path) -> None:
     assert fresh.load_cart("owner:session")[0]["dish_id"] == "D0001"
     assert fresh.get_order("TG-PERSIST")["subtotal"] == 343
     assert fresh.list_orders("owner")[0]["order_id"] == "TG-PERSIST"
+
+
+def test_followup_context_persists_with_cart_state(tmp_path) -> None:
+    db_path = str(tmp_path / "context.db")
+    first = StateStore(db_path)
+    context = {
+        "last_candidates": [{"dish_id": "D0001"}],
+        "last_safe_swaps": [{"dish_id": "D0002"}],
+        "last_profile": {"diet": "veg", "city": "Bengaluru"},
+        "last_quantity": 2,
+    }
+    first.save_session_context("owner:session", context)
+
+    fresh = StateStore(db_path)
+
+    assert fresh.load_session_context("owner:session") == context
+
+
+def test_catalog_seeding_is_idempotent() -> None:
+    app_module.STATE_STORE.seed_catalog(app_module.RESTAURANTS, app_module.DISHES)
+    app_module.STATE_STORE.seed_catalog(app_module.RESTAURANTS, app_module.DISHES)
+
+    assert app_module.STATE_STORE.catalog_counts() == (120, 3000)
+
+
+def test_order_lookup_refreshes_cache_from_sqlite() -> None:
+    client = TestClient(app)
+    owner = app_module.get_user_scope("order-cache-user")
+    app_module.STATE_STORE.save_order(
+        {
+            "order_id": "TG-CACHE-REFRESH",
+            "user_scope": owner,
+            "status": "placed",
+            "items": [],
+            "subtotal": 0,
+            "eta_minutes": 30,
+        }
+    )
+    app_module.ORDERS_BY_ID.pop("TG-CACHE-REFRESH", None)
+
+    response = client.get(
+        "/orders/TG-CACHE-REFRESH",
+        headers={"X-User-Token": "order-cache-user"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["order_id"] == "TG-CACHE-REFRESH"
+    assert app_module.ORDERS_BY_ID["TG-CACHE-REFRESH"]["status"] == "placed"
+
+    app_module.STATE_STORE.update_order(
+        "TG-CACHE-REFRESH",
+        status="cancelled",
+    )
+    refreshed = client.get(
+        "/orders/TG-CACHE-REFRESH",
+        headers={"X-User-Token": "order-cache-user"},
+    )
+    assert refreshed.json()["status"] == "cancelled"
+    assert app_module.ORDERS_BY_ID["TG-CACHE-REFRESH"]["status"] == "cancelled"
 
 
 def test_idempotency_response_aliases_persist_across_fresh_store(tmp_path) -> None:

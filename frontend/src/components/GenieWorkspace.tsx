@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   ChatPipelineStage,
   ChatResponse,
@@ -28,6 +28,7 @@ interface GenieWorkspaceProps {
   doubleConfirmationToken: string | null;
   orderResult: CartConfirmResponse | null;
   confirmLoading: boolean;
+  focusCartKey: number;
   onSendMessage: (text: string) => void;
   onCancelMessage: () => void;
   onAddToCart: (dishId: string, quantity: number) => Promise<boolean>;
@@ -172,14 +173,18 @@ export default function GenieWorkspace({
   doubleConfirmationToken,
   orderResult,
   confirmLoading,
+  focusCartKey,
   onSendMessage,
   onCancelMessage,
   onAddToCart,
   onConfirm,
   onNewSession,
 }: GenieWorkspaceProps) {
-  const [mobileTab, setMobileTab] = useState<"chat" | "picks">("chat");
+  const [activeView, setActiveView] = useState<"chat" | "media_cart">("chat");
   const [blockedOpen, setBlockedOpen] = useState(false);
+  useEffect(() => {
+    if (focusCartKey > 0) setActiveView("media_cart");
+  }, [focusCartKey]);
   const candidates = useMemo(
     () => response?.candidates.map(toCardData) ?? [],
     [response],
@@ -190,151 +195,157 @@ export default function GenieWorkspace({
 
   return (
     <section className="genie-workspace" aria-label="Genie concierge workspace">
-      <div className="genie-mobile-tabs" role="tablist" aria-label="Workspace panes">
+      <div className="genie-view-tabs" role="tablist" aria-label="Workspace panes">
         <button
           type="button"
           role="tab"
-          aria-selected={mobileTab === "chat"}
-          onClick={() => setMobileTab("chat")}
+          aria-selected={activeView === "chat"}
+          onClick={() => {
+            setActiveView("chat");
+            setBlockedOpen(false);
+          }}
         >
           Genie chat
         </button>
         <button
           type="button"
           role="tab"
-          aria-selected={mobileTab === "picks"}
-          onClick={() => setMobileTab("picks")}
+          aria-selected={activeView === "media_cart"}
+          onClick={() => setActiveView("media_cart")}
         >
           Picks &amp; cart
         </button>
       </div>
 
-      <div className={`genie-workspace-grid mobile-${mobileTab}`}>
-        <div
-          className="genie-chat-column"
-          role="tabpanel"
-          aria-label="Genie chat thread"
-        >
-          <Workbench
-            profile={profile}
-            sessionId={sessionId}
-            messages={messages}
-            loading={loading}
-            lastApiLatencyMs={lastApiLatencyMs}
-            onSendMessage={onSendMessage}
-            onAddToCart={(dishId, quantity) => {
-              void onAddToCart(dishId, quantity);
-            }}
-            onNewSession={onNewSession}
-            showResults={false}
-            requestInFlight={requestInFlight}
-            onCancelMessage={onCancelMessage}
-            workspaceTitle="Genie concierge"
-            workspaceEyebrow="01 / GENIE CONCIERGE"
-          />
-          <div className="genie-followups" aria-label="Follow-up suggestions">
-            {[
-              "make it two",
-              "pick option 2",
-              "make it jain",
-              "swap to a safe option",
-            ].map((text) => (
-              <button
-                key={text}
-                type="button"
-                disabled={loading}
-                onClick={() => onSendMessage(text)}
-              >
-                {text}
-              </button>
-            ))}
+      <div className="genie-workspace-grid">
+        {activeView === "chat" ? (
+          <div
+            className="genie-chat-column"
+            role="tabpanel"
+            aria-label="Genie chat thread"
+          >
+            <Workbench
+              profile={profile}
+              sessionId={sessionId}
+              messages={messages}
+              loading={loading}
+              lastApiLatencyMs={lastApiLatencyMs}
+              onSendMessage={onSendMessage}
+              onAddToCart={(dishId, quantity) => {
+                void onAddToCart(dishId, quantity);
+              }}
+              onNewSession={onNewSession}
+              requestInFlight={requestInFlight}
+              onCancelMessage={onCancelMessage}
+              workspaceTitle="Genie concierge"
+              workspaceEyebrow="01 / GENIE CONCIERGE"
+              quickReplies={[
+                "Make it two",
+                "Pick option 2",
+                "Make it Jain",
+                "Swap to a safe option",
+              ]}
+              showResults
+            />
           </div>
-        </div>
+        ) : (
+          <aside
+            className="genie-results-column"
+            role="tabpanel"
+            aria-label="Candidates, checkout, and orders"
+          >
+            <PipelineStepper trace={pipelineTrace} />
+            <section className="genie-candidates panel" aria-labelledby="genie-candidates-title">
+              <header className="genie-candidates-heading">
+                <div>
+                  <p className="eyebrow mono">LIVE / VERIFIED OPTIONS</p>
+                  <h2 id="genie-candidates-title">Genie picks</h2>
+                </div>
+                <button
+                  type="button"
+                  className="blocked-items-trigger"
+                  disabled={
+                    !response ||
+                    (response.blocked_items.length === 0 &&
+                      response.safe_swaps.length === 0)
+                  }
+                  onClick={() => setBlockedOpen(true)}
+                >
+                  Blocked / swaps
+                  <span className="mono">{response?.blocked_items.length ?? 0}</span>
+                </button>
+              </header>
 
-        <aside
-          className="genie-results-column"
-          role="tabpanel"
-          aria-label="Candidates, checkout, and orders"
-        >
-          <PipelineStepper trace={pipelineTrace} />
-          <section className="genie-candidates panel" aria-labelledby="genie-candidates-title">
-            <header className="genie-candidates-heading">
-              <div>
-                <p className="eyebrow mono">LIVE / VERIFIED OPTIONS</p>
-                <h2 id="genie-candidates-title">Genie picks</h2>
-              </div>
-              <button
-                type="button"
-                className="blocked-items-trigger"
-                disabled={
-                  !response ||
-                  (response.blocked_items.length === 0 &&
-                    response.safe_swaps.length === 0)
-                }
-                onClick={() => setBlockedOpen(true)}
-              >
-                Blocked / swaps
-                <span className="mono">{response?.blocked_items.length ?? 0}</span>
-              </button>
-            </header>
+              <Telemetry response={response} />
+              {response?.tradeoff_summary?.summary && (
+                <p className="genie-tradeoff">
+                  {response.tradeoff_summary.summary}
+                </p>
+              )}
+              {loading && !response ? (
+                <p className="genie-candidates-empty" role="status">
+                  Checking safety gates and finding verified options…
+                </p>
+              ) : candidates.length > 0 ? (
+                <div className="genie-candidate-list">
+                  {candidates.map((dish, index) => (
+                    <DishCard
+                      key={dish.id}
+                      dish={{
+                        ...dish,
+                        why_fits:
+                          response?.explanations?.[dish.id]?.why_fits,
+                      }}
+                      compact={index > 0}
+                      loading={loading}
+                      budgetCap={profile.budget}
+                      parsedLimit={parsedLimit}
+                      onAddToCart={(dishId, quantity) => {
+                        void onAddToCart(dishId, quantity);
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <p className="genie-candidates-empty" role="status">
+                  {response?.status === "clarify"
+                    ? `Genie needs more detail before showing safe picks. ${response.reply}`
+                    : response?.status === "refused"
+                      ? `The request was refused and no picks are available. ${response.reply}`
+                      : response
+                        ? "No safe candidates for this turn. Review the gate results or try a follow-up."
+                        : "Describe what you would like to order and the verified options will appear here."}
+                </p>
+              )}
+            </section>
 
-            <Telemetry response={response} />
-            {response?.tradeoff_summary?.summary && (
-              <p className="genie-tradeoff">
-                {response.tradeoff_summary.summary}
-              </p>
-            )}
-            {candidates.length > 0 ? (
-              <div className="genie-candidate-list">
-                {candidates.map((dish, index) => (
-                  <DishCard
-                    key={dish.id}
-                    dish={{
-                      ...dish,
-                      why_fits:
-                        response?.explanations?.[dish.id]?.why_fits,
-                    }}
-                    compact={index > 0}
-                    loading={loading}
-                    budgetCap={profile.budget}
-                    parsedLimit={parsedLimit}
-                    onAddToCart={(dishId, quantity) => {
-                      void onAddToCart(dishId, quantity);
-                    }}
-                  />
-                ))}
-              </div>
-            ) : (
-              <p className="genie-candidates-empty">
-                {response
-                  ? "No safe candidates for this turn. Review the gate results or try a follow-up."
-                  : "Describe what you would like to order and the verified options will appear here."}
-              </p>
-            )}
-          </section>
-
-          <CheckoutAndOrders
-            sessionId={sessionId}
-            profile={profile}
-            cart={cart}
-            cartLoading={cartLoading}
-            cartError={cartError}
-            appliedConstraints={response?.applied_constraints ?? null}
-            doubleConfirmationToken={doubleConfirmationToken}
-            orderResult={orderResult}
-            confirmLoading={confirmLoading}
-            onConfirm={onConfirm}
-          />
-        </aside>
+            <CheckoutAndOrders
+              sessionId={sessionId}
+              profile={profile}
+              cart={cart}
+              cartLoading={cartLoading}
+              cartError={cartError}
+              appliedConstraints={response?.applied_constraints ?? null}
+              doubleConfirmationToken={doubleConfirmationToken}
+              orderResult={orderResult}
+              confirmLoading={confirmLoading}
+              loading={loading}
+              onAddToCart={onAddToCart}
+              onConfirm={onConfirm}
+            />
+          </aside>
+        )}
       </div>
 
-      <BlockedItemsDrawer
-        open={blockedOpen}
-        response={response}
-        loading={loading}
-        onClose={() => setBlockedOpen(false)}
-        onSwapAdd={onAddToCart}
-      />
+      {activeView === "media_cart" && (
+        <BlockedItemsDrawer
+          open={blockedOpen}
+          response={response}
+          loading={loading}
+          onClose={() => setBlockedOpen(false)}
+          onSwapAdd={onAddToCart}
+        />
+      )}
     </section>
   );
 }

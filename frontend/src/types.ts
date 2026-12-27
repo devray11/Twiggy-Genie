@@ -5,6 +5,14 @@ export interface UserProfile {
   budget?: number | null;
   lat?: number | null;
   lng?: number | null;
+  address?: string;
+}
+
+export interface AuthUser {
+  name: string;
+  email: string;
+  avatar_url: string;
+  preferences: UserProfile;
 }
 
 export interface Restaurant {
@@ -21,6 +29,7 @@ export interface Restaurant {
   open_hours: string;
   is_open: boolean;
   price_band: number;
+  eta_minutes?: number;
 }
 
 export interface MenuDish {
@@ -122,6 +131,7 @@ export interface ShieldedInjection {
 
 export interface CartItem {
   dish_id: string;
+  item_id?: string;
   restaurant_id: string;
   name: string;
   quantity: number;
@@ -200,6 +210,7 @@ export type ChatPipelineStage =
   | "shielding"
   | "reranking"
   | "gate_check"
+  | "tool_trace"
   | "final";
 
 export interface PipelineTrace {
@@ -224,6 +235,14 @@ export interface ChatResponse {
   tradeoff_summary?: TradeoffSummary;
   double_confirmation_token?: string | null;
   cart: CartState;
+  tool_trace?: ToolTrace[];
+}
+
+export interface ToolTrace {
+  tool_name: string;
+  args_summary: string;
+  status: string;
+  result_summary: string;
 }
 
 export interface EvalCaseResult {
@@ -269,6 +288,15 @@ export interface Order {
   subtotal: number;
   eta_minutes: number;
   created_at?: string;
+  status_history?: Array<{ status: string; timestamp: string }>;
+  lifecycle_status?: string;
+}
+
+export interface OrderStatus {
+  order_id: string;
+  status: string;
+  lifecycle_status: string;
+  status_history: Array<{ status: string; timestamp: string }>;
 }
 
 export interface AuditEvent {

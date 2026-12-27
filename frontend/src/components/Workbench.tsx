@@ -1,10 +1,17 @@
-import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { getMenu, getRestaurants, userToken } from "../api";
 import DishCard, {
   SafeSwapPill,
   type DishCardData,
 } from "./DishCard";
 import { DishCardSkeleton } from "./Skeletons";
+import { formatLabel } from "../formatters";
 import type {
   ChatResponse,
   DishCandidate,
@@ -33,6 +40,7 @@ interface WorkbenchProps {
   onCancelMessage?: () => void;
   workspaceTitle?: string;
   workspaceEyebrow?: string;
+  quickReplies?: string[];
 }
 
 const QUICK_PROMPTS = [
@@ -64,6 +72,42 @@ function parsedTotalLimit(constraints: Record<string, unknown>): number | null {
   return Number.isFinite(amount) ? amount : null;
 }
 
+function safeResultFilters(
+  response: ChatResponse,
+  profile: UserProfile,
+): string[] {
+  const constraints = response.applied_constraints;
+  const city =
+    typeof constraints.city === "string" ? constraints.city : profile.city;
+  const diet =
+    typeof constraints.diet === "string" ? constraints.diet : profile.diet;
+  const rawAllergens = Array.isArray(constraints.allergens)
+    ? constraints.allergens.filter(
+        (allergen): allergen is string => typeof allergen === "string",
+      )
+    : profile.allergens;
+  const budget = parsedTotalLimit(constraints) ?? profile.budget;
+  const eta =
+    typeof constraints.max_eta_minutes === "number"
+      ? constraints.max_eta_minutes
+      : null;
+  const spice =
+    typeof constraints.spice_min === "number" ? constraints.spice_min : null;
+
+  return [
+    `CITY / ${city}`,
+    `DIET / ${formatLabel(diet)}`,
+    ...(rawAllergens.length
+      ? [`AVOIDS / ${rawAllergens.map(formatLabel).join(", ")}`]
+      : []),
+    ...(budget != null
+      ? [`BUDGET / ≤₹${budget.toLocaleString("en-IN")}`]
+      : []),
+    ...(eta != null ? [`ETA / ≤${eta} min`] : []),
+    ...(spice != null ? [`SPICE / ≥${spice}`] : []),
+  ];
+}
+
 function candidateRows(
   candidates: DishCandidate[],
   onAddToCart: (dishId: string, quantity: number) => void,
@@ -91,6 +135,7 @@ function candidateRows(
         key={candidate.dish_id}
         dish={dish}
         compact
+        directAdd
         budgetCap={budgetCap}
         parsedLimit={parsedLimit}
         onAddToCart={onAddToCart}
@@ -113,6 +158,7 @@ export default function Workbench({
   onCancelMessage,
   workspaceTitle = "Operational ledger",
   workspaceEyebrow = "01 / ORDER BRIEF",
+  quickReplies = [],
 }: WorkbenchProps) {
   const [draft, setDraft] = useState("");
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
@@ -120,6 +166,12 @@ export default function Workbench({
   const [menuDishes, setMenuDishes] = useState<MenuDish[]>([]);
   const [menuError, setMenuError] = useState<string | null>(null);
   const [menuLoading, setMenuLoading] = useState(false);
+  const turnLogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const turnLog = turnLogRef.current;
+    if (turnLog) turnLog.scrollTop = turnLog.scrollHeight;
+  }, [messages, loading]);
 
   useEffect(() => {
     let active = true;
@@ -220,6 +272,33 @@ export default function Workbench({
         </div>
       </div>
 
+      <div className="chat-profile-strip" aria-label="Current order profile">
+        <div>
+          <span>City</span>
+          <strong>{profile.city}</strong>
+        </div>
+        <div>
+          <span>Diet</span>
+          <strong>{formatLabel(profile.diet)}</strong>
+        </div>
+        <div>
+          <span>Allergy</span>
+          <strong>
+            {profile.allergens.length
+              ? profile.allergens.map(formatLabel).join(", ")
+              : "None"}
+          </strong>
+        </div>
+        <div>
+          <span>Budget Cap</span>
+          <strong>
+            {profile.budget == null
+              ? "Open"
+              : `₹${profile.budget.toLocaleString("en-IN")}`}
+          </strong>
+        </div>
+      </div>
+
       <details className="menu-browser">
         <summary>Browse safe restaurant menus</summary>
         <div className="menu-browser-controls">
@@ -293,24 +372,36 @@ export default function Workbench({
         ))}
       </div>
 
-      <div className="turn-log" aria-live="polite">
+      <div
+        className="turn-log"
+        ref={turnLogRef}
+        role="log"
+        aria-label="Conversation"
+        aria-live="polite"
+      >
         {messages.length === 0 ? (
           <div className="turn-empty">
-            <span className="mono">ACTIVE PROFILE</span>
-            <p>
-              {profile.city} / {profile.diet} /{" "}
-              {profile.allergens.length
-                ? profile.allergens.join(", ")
-                : "no allergens"}{" "}
-              / {profile.budget == null ? "budget open" : `₹${profile.budget}`}
-            </p>
+            <span className="mono">YOUR GENIE IS READY</span>
+            <p>Ask for a dish, cuisine, or delivery time to get started.</p>
           </div>
         ) : (
-          messages.map((turn, index) => (
-            <div
-              className={`turn turn-${turn.role}`}
-              key={`${turn.role}-${index}`}
-            >
+          messages.map((turn, index) => {
+            const previousTurn = messages[index - 1];
+            const searchQuery =
+              previousTurn?.role === "user" ? previousTurn.text ?? "" : "";
+            const hasSafeResults = (turn.response?.candidates.length ?? 0) > 0;
+            const shieldFlags = [
+              ...new Set(
+                turn.response?.shielded_injections.flatMap(
+                  (shield) => shield.flags,
+                ) ?? [],
+              ),
+            ];
+            return (
+              <div
+                className={`turn turn-${turn.role}`}
+                key={`${turn.role}-${index}`}
+              >
               {turn.role === "user" ? (
                 <div className="user-turn">
                   <span className="mono">YOU</span>
@@ -330,7 +421,28 @@ export default function Workbench({
                         {turn.response.status}
                       </span>
                     </div>
-                    <p className="assistant-reply">{turn.response.reply}</p>
+                    {hasSafeResults && (
+                      <div className="safe-results-summary">
+                        <strong className="mono">SAFE RESULTS FOR</strong>
+                        <span className="safe-results-query">
+                          {searchQuery || "your request"}
+                        </span>
+                        <div className="safe-results-filters">
+                          {safeResultFilters(turn.response, profile).map(
+                            (filter) => (
+                              <span className="mono" key={filter}>
+                                {filter}
+                              </span>
+                            ),
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    <p className="assistant-reply">
+                      {hasSafeResults && turn.response.status === "clarify"
+                        ? `Showing ${turn.response.candidates.length} safe match${turn.response.candidates.length === 1 ? "" : "es"} under these filters.`
+                        : turn.response.reply}
+                    </p>
 
                     <div className="constraint-chips" aria-label="Applied constraints">
                       <span>CITY: {profile.city}</span>
@@ -353,11 +465,19 @@ export default function Workbench({
                     </div>
 
                     {turn.response.shielded_injections.length > 0 && (
-                      <div className="shield-alert">
-                        <div className="shield-heading">
+                      <details className="shield-alert">
+                        <summary className="shield-summary">
                           <span className="shield-badge">SHIELD ACTIVE</span>
                           <span className="mono">PROMPT INJECTION NEUTRALIZED</span>
-                        </div>
+                          {shieldFlags.map((flag) => (
+                            <span className="shield-audit-flag mono" key={flag}>
+                              {flag}
+                            </span>
+                          ))}
+                          <span className="shield-details-label mono">
+                            DETAILS
+                          </span>
+                        </summary>
                         {turn.response.shielded_injections.map((shield) => (
                           <div
                             className="shield-item"
@@ -374,7 +494,7 @@ export default function Workbench({
                             <p>{shield.safe_description}</p>
                           </div>
                         ))}
-                      </div>
+                      </details>
                     )}
 
                     {showResults && turn.response.candidates.length > 0 && (
@@ -480,13 +600,29 @@ export default function Workbench({
                   </div>
                 )
               )}
-            </div>
-          ))
+              </div>
+            );
+          })
         )}
         {loading && (
           <div className="turn-loading mono">GENIE / CHECKING GUARDRAILS…</div>
         )}
       </div>
+
+      {quickReplies.length > 0 && (
+        <div className="chat-quick-replies" aria-label="Quick replies">
+          {quickReplies.map((reply) => (
+            <button
+              key={reply}
+              type="button"
+              disabled={loading}
+              onClick={() => submit(reply)}
+            >
+              {reply}
+            </button>
+          ))}
+        </div>
+      )}
 
       <form className="composer" onSubmit={handleSubmit}>
         <textarea

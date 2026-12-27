@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getDishMedia } from "../api";
+import { formatLabel } from "../formatters";
 
 export interface DishCardData {
   id: string;
@@ -29,6 +30,7 @@ interface DishCardProps {
   onAddToCart: (dishId: string, quantity: number) => void;
   loading?: boolean;
   compact?: boolean;
+  directAdd?: boolean;
   safeSwap?: boolean;
   blockedReasons?: string[];
   safeSwaps?: SafeSwapOption[];
@@ -83,6 +85,7 @@ export default function DishCard({
   onAddToCart,
   loading = false,
   compact = false,
+  directAdd = false,
   safeSwap = false,
   blockedReasons = [],
   safeSwaps = [],
@@ -91,10 +94,14 @@ export default function DishCard({
   parsedLimit,
 }: DishCardProps) {
   const imageRef = useRef<HTMLDivElement>(null);
-  const fallbackImage = useMemo(() => createFallbackImage(dish), [dish]);
+  const fallbackImage = useMemo(
+    () => createFallbackImage(dish),
+    [dish.id, dish.name],
+  );
   const [imageSource, setImageSource] = useState(fallbackImage);
   const [imageAlt, setImageAlt] = useState(`Illustration of ${dish.name}`);
   const [mediaDiet, setMediaDiet] = useState(dish.veg_type ?? "");
+  const [pendingQuantity, setPendingQuantity] = useState<number | null>(null);
   const isBlocked = blockedReasons.length > 0;
   const dietLabel = mediaDiet || "DISH";
 
@@ -107,7 +114,10 @@ export default function DishCard({
     const fetchMedia = async () => {
       try {
         const response = await getDishMedia(dish.id);
-        const imageUri = response.media.image_uri;
+        const imageUri = response.media.image_uri.replace(
+          /^data:image\/svg\+xml;utf8,/i,
+          "data:image/svg+xml;charset=utf-8,",
+        );
         if (
           active &&
           typeof imageUri === "string" &&
@@ -157,9 +167,6 @@ export default function DishCard({
           loading="lazy"
           onError={() => setImageSource(fallbackImage)}
         />
-        <span className={`dish-diet-mark diet-${dietLabel}`}>
-          {dietLabel.toUpperCase()}
-        </span>
       </div>
       <div className="dish-card-content">
         <div className="dish-card-heading">
@@ -176,44 +183,42 @@ export default function DishCard({
           </strong>
         </div>
 
-        <div className="dish-card-badges">
-          {dish.jain_friendly && <span className="dish-badge">JAIN</span>}
-          {dish.spice_level != null && (
-            <span className="dish-badge">SPICE {dish.spice_level}</span>
-          )}
-          {dish.prep_minutes != null && dish.transit_minutes != null && (
-            <span className="dish-badge">
-              {dish.prep_minutes}m prep + {dish.transit_minutes}m transit
-            </span>
-          )}
-          {dish.eta_minutes != null &&
-            (dish.prep_minutes == null || dish.transit_minutes == null) && (
-              <span className="dish-badge">{dish.eta_minutes}m ETA</span>
+        <details className="dish-tag-details">
+          <summary aria-label={`Dietary, allergen, and delivery details for ${dish.name}`}>
+            Diet &amp; Details
+          </summary>
+          <div className="dish-tag-popover">
+            {mediaDiet && <span className={`dish-tag diet-${dietLabel}`}>{formatLabel(dietLabel)}</span>}
+            {dish.jain_friendly && <span className="dish-tag">{formatLabel("Jain")}</span>}
+            {dish.spice_level != null && (
+              <span className="dish-tag">{formatLabel(`Spice ${dish.spice_level}`)}</span>
             )}
-        </div>
-
-        {dish.allergens.length > 0 && (
-          <div className="dish-allergens" aria-label="Allergens">
+            {dish.prep_minutes != null && dish.transit_minutes != null && (
+              <span className="dish-tag">
+                {dish.prep_minutes} Min Prep + {dish.transit_minutes} Min Transit
+              </span>
+            )}
+            {dish.eta_minutes != null &&
+              (dish.prep_minutes == null || dish.transit_minutes == null) && (
+                <span className="dish-tag">{dish.eta_minutes} Min ETA</span>
+              )}
             {dish.allergens.map((allergen) => (
-              <span key={allergen}>CONTAINS {allergen.replace("_", " ")}</span>
+              <span key={allergen} className="dish-tag dish-tag--allergen">
+                Contains {formatLabel(allergen)}
+              </span>
             ))}
-          </div>
-        )}
-
-        {(budgetCap != null || parsedLimit != null) && (
-          <div className="dish-budget-context">
             {budgetCap != null && (
-              <span>
+              <span className="dish-tag">
                 Budget Cap ₹{budgetCap.toLocaleString("en-IN")}
               </span>
             )}
             {parsedLimit != null && (
-              <span>
+              <span className="dish-tag">
                 Parsed Limit ₹{parsedLimit.toLocaleString("en-IN")}
               </span>
             )}
           </div>
-        )}
+        </details>
 
         {dish.why_fits && <p className="dish-why-fits">{dish.why_fits}</p>}
 
@@ -235,14 +240,72 @@ export default function DishCard({
         )}
 
         {!isBlocked && (
-          <button
-            className="dish-add-button"
-            type="button"
-            disabled={loading}
-            onClick={() => onAddToCart(dish.id, 1)}
-          >
-            {safeSwap ? "Add safe swap" : "Add to cart"}
-          </button>
+          directAdd ? (
+            <button
+              className="dish-add-button"
+              type="button"
+              disabled={loading}
+              onClick={() => onAddToCart(dish.id, 1)}
+            >
+              Add
+            </button>
+          ) : pendingQuantity == null ? (
+            <button
+              className="dish-add-button"
+              type="button"
+              disabled={loading}
+              onClick={() => setPendingQuantity(1)}
+            >
+              Add
+            </button>
+          ) : (
+            <div className="dish-add-selection">
+              <div className="dish-quantity-stepper" aria-label={`Quantity for ${dish.name}`}>
+                <button
+                  type="button"
+                  aria-label="Decrease quantity"
+                  disabled={loading || pendingQuantity <= 1}
+                  onClick={() =>
+                    setPendingQuantity((quantity) =>
+                      quantity == null ? 1 : Math.max(1, quantity - 1),
+                    )
+                  }
+                >
+                  −
+                </button>
+                <output aria-live="polite">{pendingQuantity}</output>
+                <button
+                  type="button"
+                  aria-label="Increase quantity"
+                  disabled={loading}
+                  onClick={() =>
+                    setPendingQuantity((quantity) => (quantity ?? 0) + 1)
+                  }
+                >
+                  +
+                </button>
+              </div>
+              <button
+                className="dish-add-confirm"
+                type="button"
+                disabled={loading}
+                onClick={() => {
+                  onAddToCart(dish.id, pendingQuantity);
+                  setPendingQuantity(null);
+                }}
+              >
+                {safeSwap ? "Add Safe Swap" : `Add ${pendingQuantity}`}
+              </button>
+              <button
+                className="dish-add-cancel"
+                type="button"
+                disabled={loading}
+                onClick={() => setPendingQuantity(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          )
         )}
       </div>
     </article>

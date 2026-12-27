@@ -1,4 +1,6 @@
 import json
+import logging
+import math
 import os
 import re
 import urllib.parse
@@ -6,10 +8,12 @@ import urllib.request
 from typing import Any
 
 try:
+    from .external_api import post_json
     from .guardrails import normalize_allergen
     from .models import Dish, UserProfile
     from .seed import DISHES_BY_ID, RESTAURANTS_BY_ID
 except ImportError:
+    from external_api import post_json
     from guardrails import normalize_allergen
     from models import Dish, UserProfile
     from seed import DISHES_BY_ID, RESTAURANTS_BY_ID
@@ -70,6 +74,33 @@ CITY_THEMES: dict[str, dict[str, Any]] = {
     },
 }
 
+logger = logging.getLogger("twiggy.media_intelligence")
+MAX_VISION_BUDGET = 100_000
+MAX_VISION_ETA_MINUTES = 1_440
+
+
+class InvalidVisionConstraintError(ValueError):
+    pass
+
+
+def _validated_vision_limit(
+    name: str,
+    value: Any,
+    maximum: int,
+) -> int | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or (isinstance(value, float) and not math.isfinite(value))
+        or value < 0
+    ):
+        raise InvalidVisionConstraintError(
+            f"Vision {name} must be a non-negative finite number"
+        )
+    return min(int(value), maximum)
+
 
 def get_city_theme_spec(city: str) -> dict[str, Any]:
     for supported in SUPPORTED_CITIES:
@@ -88,6 +119,8 @@ def _deterministic_caption_constraints(
         "allergens": [],
         "budget": None,
         "max_eta_minutes": None,
+        "city": None,
+        "quantity": None,
     }
 
     diet_match = re.search(
@@ -121,7 +154,23 @@ def _deterministic_caption_constraints(
         "gluten": "gluten",
     }
     allergens: list[str] = []
+    egg_excluded = bool(
+        re.search(
+            r"\b(?:no\s+eggs?|without\s+eggs?|eggs?\s+(?:allergy|allergic|intolerance))\b"
+            r"|\b(?:allergy|allergic)\s+to\s+eggs?\b",
+            text,
+        )
+    )
+    egg_inclusive = not egg_excluded and bool(
+        re.search(
+            r"\b(?:eggetarian|egg\s+diet|egg[- ]?(?:based|inclusive)|"
+            r"eggs?\s+(?:okay|allowed|included)|include\s+eggs?)\b",
+            text,
+        )
+    )
     for alias, _ in allergen_aliases.items():
+        if alias in {"egg", "eggs"} and egg_inclusive:
+            continue
         if re.search(rf"\b{re.escape(alias)}\b", text):
             canonical = normalize_allergen(alias)
             if canonical not in allergens:
@@ -142,7 +191,45 @@ def _deterministic_caption_constraints(
     if eta_match:
         extracted["max_eta_minutes"] = int(eta_match.group(1))
 
-    if not extracted["diet"] and not allergens and extracted["budget"] is None:
+    for city in SUPPORTED_CITIES:
+        if re.search(rf"\b{re.escape(city.lower())}\b", text):
+            extracted["city"] = city
+            break
+
+    quantity_words = {
+        "one": 1,
+        "two": 2,
+        "three": 3,
+        "four": 4,
+        "five": 5,
+    }
+    quantity_match = re.search(
+        r"\b(?:for|make it)\s+(one|two|three|four|five|\d{1,3})\b",
+        text,
+    )
+    if quantity_match:
+        raw_quantity = quantity_match.group(1)
+        quantity = quantity_words.get(raw_quantity, int(raw_quantity) if raw_quantity.isdigit() else 0)
+        if 1 <= quantity <= 100:
+            extracted["quantity"] = quantity
+    else:
+        quantity_match = re.search(
+            r"\b(\d{1,3})\s+(?:servings?|items?|dishes?|orders?)\b",
+            text,
+        )
+        if quantity_match and 1 <= int(quantity_match.group(1)) <= 100:
+            extracted["quantity"] = int(quantity_match.group(1))
+
+    if not any(
+        (
+            extracted["diet"],
+            allergens,
+            extracted["budget"],
+            extracted["max_eta_minutes"],
+            extracted["city"],
+            extracted["quantity"],
+        )
+    ):
         return extracted, ["No dietary or allergen constraint could be determined from the caption."]
     return extracted, []
 
@@ -159,21 +246,32 @@ def extract_constraints_from_media(
         profile,
     )
 
-    api_key = os.getenv("OPENAI_API_KEY")
+    openrouter_key = os.getenv("OPENROUTER_VISION_API_KEY")
+    openai_key = os.getenv("OPENAI_API_KEY")
+    api_key = openrouter_key or openai_key
     if api_key:
         if not image_base64:
             warnings.append("No image was supplied; only the caption was considered.")
         else:
             try:
+                is_openrouter = bool(openrouter_key)
                 payload = {
-                    "model": "gpt-4o-mini",
+                    "model": (
+                        os.getenv(
+                            "PHOTO_VISION_MODEL",
+                            "nvidia/nemotron-3.5-super-vl:free",
+                        )
+                        if is_openrouter
+                        else "gpt-4o-mini"
+                    ),
                     "messages": [
                         {
                             "role": "system",
                             "content": (
                                 "Extract diet, allergens, budget, and ETA constraints "
                                 "from the image/caption. Never claim dish facts. "
-                                "Return JSON with diet, allergens, budget, max_eta_minutes."
+                                "Return JSON with diet, allergens, budget, "
+                                "max_eta_minutes, city, and quantity."
                             ),
                         },
                         {
@@ -195,7 +293,11 @@ def extract_constraints_from_media(
                     "temperature": 0,
                 }
                 request = urllib.request.Request(
-                    "https://api.openai.com/v1/chat/completions",
+                    (
+                        "https://openrouter.ai/api/v1/chat/completions"
+                        if is_openrouter
+                        else "https://api.openai.com/v1/chat/completions"
+                    ),
                     data=json.dumps(payload).encode("utf-8"),
                     headers={
                         "Authorization": f"Bearer {api_key}",
@@ -203,8 +305,15 @@ def extract_constraints_from_media(
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(request, timeout=4) as response:
-                    data = json.loads(response.read().decode("utf-8"))
+                data = post_json(
+                    request,
+                    operation=(
+                        "OpenRouter vision constraint extraction"
+                        if is_openrouter
+                        else "OpenAI media constraint extraction"
+                    ),
+                    open_url=urllib.request.urlopen,
+                )
                 content = data["choices"][0]["message"]["content"]
                 parsed = json.loads(content)
                 if not isinstance(parsed, dict):
@@ -216,11 +325,49 @@ def extract_constraints_from_media(
                         canonical = normalize_allergen(value)
                         if canonical not in extracted_allergens:
                             extracted_allergens.append(canonical)
+                budget = _validated_vision_limit(
+                    "budget",
+                    parsed.get("budget"),
+                    MAX_VISION_BUDGET,
+                )
+                eta = _validated_vision_limit(
+                    "max_eta_minutes",
+                    parsed.get("max_eta_minutes"),
+                    MAX_VISION_ETA_MINUTES,
+                )
+                city = parsed.get("city")
+                if city is not None:
+                    if not isinstance(city, str) or city.casefold() not in {
+                        supported.casefold() for supported in SUPPORTED_CITIES
+                    }:
+                        raise InvalidVisionConstraintError(
+                            "Vision city is not supported"
+                        )
+                    city = next(
+                        supported
+                        for supported in SUPPORTED_CITIES
+                        if supported.casefold() == city.casefold()
+                    )
+                quantity = parsed.get("quantity")
+                if quantity is not None and (
+                    isinstance(quantity, bool)
+                    or not isinstance(quantity, int)
+                    or not 1 <= quantity <= 100
+                ):
+                    raise InvalidVisionConstraintError(
+                        "Vision quantity must be an integer from 1 to 100"
+                    )
                 extracted = {
-                    "diet": parsed.get("diet"),
-                    "allergens": extracted_allergens,
-                    "budget": parsed.get("budget"),
-                    "max_eta_minutes": parsed.get("max_eta_minutes"),
+                    "diet": parsed.get("diet") or extracted["diet"],
+                    "allergens": extracted_allergens or extracted["allergens"],
+                    "budget": budget if budget is not None else extracted["budget"],
+                    "max_eta_minutes": (
+                        eta if eta is not None else extracted["max_eta_minutes"]
+                    ),
+                    "city": city or extracted["city"],
+                    "quantity": (
+                        quantity if quantity is not None else extracted["quantity"]
+                    ),
                 }
                 return {
                     "mode": "vision",
@@ -229,16 +376,30 @@ def extract_constraints_from_media(
                         "diet": extracted["diet"],
                         "allergens": extracted["allergens"],
                         "budget": extracted["budget"],
+                        "max_eta_minutes": extracted["max_eta_minutes"],
+                        "city": extracted["city"],
+                        "quantity": extracted["quantity"],
                     },
                     "requires_user_confirmation": True,
                     "warnings": warnings,
                     "current_profile": profile.model_dump(),
                 }
+            except InvalidVisionConstraintError:
+                raise
             except Exception as exc:
-                warnings.append(f"Vision extraction failed: {type(exc).__name__}")
+                logger.warning(
+                    "Vision media constraint extraction failed; using deterministic caption parsing: %s",
+                    exc,
+                )
+                warnings.append(
+                    f"Vision extraction failed: {type(exc).__name__}: {exc}"
+                )
 
     if not api_key:
-        warnings.append("OPENAI_API_KEY is unset; used deterministic caption parsing.")
+        warnings.append(
+            "OPENROUTER_VISION_API_KEY/OPENAI_API_KEY is unset; "
+            "used deterministic caption parsing."
+        )
     return {
         "mode": "deterministic_fallback",
         "extracted_constraints": extracted,
@@ -246,6 +407,9 @@ def extract_constraints_from_media(
             "diet": extracted["diet"],
             "allergens": extracted["allergens"],
             "budget": extracted["budget"],
+            "max_eta_minutes": extracted["max_eta_minutes"],
+            "city": extracted["city"],
+            "quantity": extracted["quantity"],
         },
         "requires_user_confirmation": True,
         "warnings": warnings,

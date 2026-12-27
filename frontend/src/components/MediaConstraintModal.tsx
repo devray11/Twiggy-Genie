@@ -19,6 +19,10 @@ const ALLOWED_ALLERGENS = new Set([
   "shellfish",
   "egg",
 ]);
+const DIET_ALIASES: Record<string, string> = {
+  eggetarian: "egg",
+  vegetarian: "veg",
+};
 
 interface MediaConstraintModalProps {
   open: boolean;
@@ -56,6 +60,9 @@ export default function MediaConstraintModal({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const requestIdRef = useRef(0);
+  onCloseRef.current = onClose;
   const [file, setFile] = useState<File | null>(null);
   const [caption, setCaption] = useState("");
   const [result, setResult] = useState<MediaConstraintResponse | null>(null);
@@ -64,6 +71,7 @@ export default function MediaConstraintModal({
 
   useEffect(() => {
     if (!open) {
+      requestIdRef.current += 1;
       setFile(null);
       setCaption("");
       setResult(null);
@@ -74,14 +82,14 @@ export default function MediaConstraintModal({
     returnFocusRef.current = document.activeElement as HTMLElement | null;
     closeRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       returnFocusRef.current?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   function chooseFile(event: ChangeEvent<HTMLInputElement>) {
     const selected = event.target.files?.[0] ?? null;
@@ -117,23 +125,26 @@ export default function MediaConstraintModal({
     setError(null);
     setResult(null);
     setLoading(true);
+    const requestId = ++requestIdRef.current;
     try {
       const imageBase64 = file ? await readImageAsBase64(file) : undefined;
-      setResult(
-        await postMediaConstraints(profile, {
-          caption: trimmedCaption || undefined,
-          imageBase64,
-          mimeType: file?.type,
-        }),
-      );
+      if (requestId !== requestIdRef.current) return;
+      const response = await postMediaConstraints(profile, {
+        caption: trimmedCaption || undefined,
+        imageBase64,
+        mimeType: file?.type,
+      });
+      if (requestId === requestIdRef.current) setResult(response);
     } catch (requestError) {
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Unable to parse the media constraints.",
-      );
+      if (requestId === requestIdRef.current) {
+        setError(
+          requestError instanceof Error
+            ? requestError.message
+            : "Unable to parse the media constraints.",
+        );
+      }
     } finally {
-      setLoading(false);
+      if (requestId === requestIdRef.current) setLoading(false);
     }
   }
 
@@ -142,8 +153,9 @@ export default function MediaConstraintModal({
     const delta = result.profile_delta;
     const nextProfile: UserProfile = {
       ...profile,
-      ...(delta.diet && ALLOWED_DIETS.has(delta.diet)
-        ? { diet: delta.diet }
+      ...(delta.diet &&
+      ALLOWED_DIETS.has(DIET_ALIASES[delta.diet] ?? delta.diet)
+        ? { diet: DIET_ALIASES[delta.diet] ?? delta.diet }
         : {}),
       ...(delta.allergens.length > 0
         ? {

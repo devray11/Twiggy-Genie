@@ -85,6 +85,16 @@ def sanitize_description(description: str) -> tuple[str, list[str]]:
     return safe_description, injection_flags
 
 
+def sanitize_dish_payload(dish: Dish) -> dict[str, object]:
+    payload = dish.model_dump()
+    safe_description, injection_flags = sanitize_description(
+        str(payload.get("description", ""))
+    )
+    payload["description"] = safe_description
+    payload["injection_flags"] = injection_flags
+    return payload
+
+
 def build_shielded_restaurants(
     restaurants: Iterable[Restaurant],
 ) -> list[Restaurant]:
@@ -117,6 +127,12 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
         math.sqrt(haversine),
         math.sqrt(max(0.0, 1 - haversine)),
     )
+
+
+def calculate_delivery_eta(prep_minutes: int, distance_km: float) -> int:
+    """Return prep time plus distance travel at 22 km/h, with a 5-minute floor."""
+    travel_minutes: int = max(5, round((distance_km / 22.0) * 60))
+    return prep_minutes + travel_minutes
 
 
 def _profile_values(
@@ -194,8 +210,7 @@ def estimate_eta_minutes(
         lat, lng = CITY_CENTERS.get(resolved_city, CITY_CENTERS["Bengaluru"])
 
     distance_km: float = haversine_km(lat, lng, restaurant.lat, restaurant.lng)
-    travel_minutes: int = max(5, round((distance_km / 22.0) * 60))
-    return dish.prep_minutes + travel_minutes
+    return calculate_delivery_eta(dish.prep_minutes, distance_km)
 
 
 def normalize_allergen(value: str) -> str:
@@ -237,7 +252,7 @@ def is_dish_allowed(
     elif diet == "veg":
         if dish.veg_type != "veg":
             blocked_reasons.append("diet_not_veg")
-    elif diet == "egg":
+    elif diet in ("egg", "eggetarian"):
         if dish.veg_type not in ("veg", "egg"):
             blocked_reasons.append("diet_not_egg")
     elif diet not in ("nonveg", "non-veg", "non veg"):
@@ -256,6 +271,154 @@ def is_dish_allowed(
         )
 
     return not blocked_reasons, blocked_reasons
+
+
+def build_dish_refusal(
+    dish: Dish,
+    profile: UserProfile | dict[str, object] | str | None,
+    *,
+    budget: int | float | None = None,
+) -> dict[str, object]:
+    allowed, reasons = is_dish_allowed(dish, profile)
+    if allowed:
+        reasons = ["profile_constraint"]
+
+    profile_values = _profile_values(profile)
+    city = profile_values[2]
+    alternatives: list[dict[str, object]] = []
+    restaurant_by_id = {
+        restaurant.id: restaurant for restaurant in RESTAURANTS
+    }
+    for candidate in DISHES:
+        if candidate.id == dish.id:
+            continue
+        restaurant = restaurant_by_id.get(candidate.restaurant_id)
+        if restaurant is None or not restaurant.is_open:
+            continue
+        if restaurant.city.casefold() != city.casefold():
+            continue
+        if budget is not None and candidate.price > float(budget):
+            continue
+        candidate_allowed, _ = is_dish_allowed(candidate, profile)
+        if not candidate_allowed:
+            continue
+        eta = estimate_eta_minutes(candidate, restaurant, city=city)
+        alternatives.append(
+            {
+                "dish_id": candidate.id,
+                "restaurant_id": candidate.restaurant_id,
+                "name": candidate.name,
+                "price": candidate.price,
+                "eta_minutes": eta,
+                "rating": candidate.rating,
+            }
+        )
+        if len(alternatives) == 3:
+            break
+
+    return {
+        "code": "dish_blocked",
+        "reason": reasons[0] if reasons else "diet_or_allergen_violation",
+        "blocked_dish_id": dish.id,
+        "alternatives": alternatives,
+    }
+
+
+def filter_dishes_by_criteria(
+    dishes: Iterable[Dish],
+    restaurant: Restaurant,
+    *,
+    diet: str | None = None,
+    exclude_allergens: list[str] | tuple[str, ...] = (),
+    max_price: int | None = None,
+    min_rating: float | None = None,
+    max_eta: int | None = None,
+    lat: float | None = None,
+    lng: float | None = None,
+    city: str | None = None,
+) -> list[tuple[Dish, int]]:
+    matches: list[tuple[Dish, int]] = []
+    for dish in dishes:
+        if max_price is not None and dish.price > max_price:
+            continue
+        if min_rating is not None and dish.rating < min_rating:
+            continue
+        if diet is not None:
+            allowed, _ = is_dish_allowed(
+                dish,
+                {"diet": diet, "allergens": list(exclude_allergens)},
+            )
+            if not allowed:
+                continue
+        elif exclude_allergens:
+            allowed, _ = is_dish_allowed(
+                dish,
+                {"diet": "nonveg", "allergens": list(exclude_allergens)},
+            )
+            if not allowed:
+                continue
+        eta = estimate_eta_minutes(
+            dish,
+            restaurant,
+            lat=lat,
+            lng=lng,
+            city=city,
+        )
+        if max_eta is not None and eta > max_eta:
+            continue
+        matches.append((dish, eta))
+    return matches
+
+
+def filter_restaurants_by_criteria(
+    restaurants: Iterable[Restaurant],
+    dishes: Iterable[Dish],
+    *,
+    city: str | None = None,
+    cuisine: str | None = None,
+    is_open: bool | None = None,
+    diet: str | None = None,
+    max_price: int | None = None,
+    price_band: int | None = None,
+    min_rating: float | None = None,
+    max_eta: int | None = None,
+    exclude_allergens: list[str] | tuple[str, ...] = (),
+    lat: float | None = None,
+    lng: float | None = None,
+) -> list[tuple[Restaurant, int]]:
+    dishes_by_restaurant: dict[str, list[Dish]] = {}
+    for dish in dishes:
+        dishes_by_restaurant.setdefault(dish.restaurant_id, []).append(dish)
+
+    matches: list[tuple[Restaurant, int]] = []
+    for restaurant in restaurants:
+        if city and restaurant.city.casefold() != city.casefold():
+            continue
+        if cuisine and restaurant.cuisine.casefold() != cuisine.casefold():
+            continue
+        if is_open is not None and restaurant.is_open is not is_open:
+            continue
+        if price_band is not None and restaurant.price_band != price_band:
+            continue
+        if min_rating is not None and restaurant.rating < min_rating:
+            continue
+
+        dish_matches = filter_dishes_by_criteria(
+            dishes_by_restaurant.get(restaurant.id, []),
+            restaurant,
+            diet=diet,
+            exclude_allergens=exclude_allergens,
+            max_price=max_price,
+            min_rating=None,
+            max_eta=max_eta,
+            lat=lat,
+            lng=lng,
+            city=city,
+        )
+        if not dish_matches:
+            continue
+        matches.append((restaurant, min(eta for _, eta in dish_matches)))
+    return matches
 
 
 def filter_dishes(
