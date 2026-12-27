@@ -1,0 +1,95 @@
+:root {
+  font-family: "Inter", sans-serif;
+  color: #141413;
+  background: #f7f5f0;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+
+  --surface-canvas: #f7f5f0;
+  --surface-panel: #ffffff;
+  --ink: #141413;
+  --ink-muted: #716e67;
+  --border: #e4e0d8;
+  --accent: #c84b24;
+  --safe: #157347;
+  --warning: #b45309;
+  --shadow: none;
+  --font-display: "Fraunces", Georgia, serif;
+  --font-ui: "Inter", sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-width: 320px;
+  min-height: 100%;
+  scrollbar-color: #c9c4ba var(--surface-canvas);
+  scrollbar-width: thin;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  color: inherit;
+}
+
+a {
+  color: inherit;
+}
+
+::selection {
+  color: var(--surface-panel);
+  background: var(--accent);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--surface-canvas);
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid var(--surface-canvas);
+  border-radius: 999px;
+  background: #c9c4ba;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.split-pane {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
+  gap: 20px;
+}
+
+.panel {
+  border: 1px solid var(--border);
+  background: var(--surface-panel);
+  box-shadow: var(--shadow);
+}
+
+@media (max-width: 760px) {
+  .split-pane {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

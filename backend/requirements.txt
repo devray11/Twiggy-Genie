@@ -1,0 +1,6 @@
+fastapi
+uvicorn[standard]
+pydantic
+python-dotenv
+mcp>=1.0,<2
+pytest>=8,<10
