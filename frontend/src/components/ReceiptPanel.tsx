@@ -4,6 +4,7 @@ import {
   getOrder,
   getOrders,
 } from "../api";
+import { OrderLedgerSkeleton } from "./Skeletons";
 import type {
   CartConfirmResponse,
   CartState,
@@ -288,6 +289,7 @@ export default function ReceiptPanel({
           <p id="recent-orders-title" className="eyebrow mono">RECENT ORDERS</p>
           {ordersLoading && <span className="mono">LOADING</span>}
         </div>
+        {ordersLoading && orders.length === 0 && <OrderLedgerSkeleton />}
         {ordersError && <p className="order-feedback">{ordersError}</p>}
         {cancelError && <p className="order-feedback">{cancelError}</p>}
         {orders.length === 0 ? (

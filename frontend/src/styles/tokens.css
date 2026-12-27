@@ -1,4 +1,11 @@
 :root {
+  --city-accent: #7C3AED;
+  --city-accent-soft: #EDE9FE;
+  --city-surface-tint: #DCFCE7;
+  --city-hero-gradient: linear-gradient(112deg, #312E81, #7C3AED, #DCFCE7);
+  --city-badge-ink: #FFFFFF;
+  --city-display-font: "Fraunces", Georgia, serif;
+
   font-family: "Inter", sans-serif;
   color: #141413;
   background: #f7f5f0;
@@ -10,11 +17,11 @@
   --ink: #141413;
   --ink-muted: #716e67;
   --border: #e4e0d8;
-  --accent: #c84b24;
+  --accent: var(--city-accent);
   --safe: #157347;
   --warning: #b45309;
   --shadow: none;
-  --font-display: "Fraunces", Georgia, serif;
+  --font-display: var(--city-display-font);
   --font-ui: "Inter", sans-serif;
   --font-mono: "JetBrains Mono", monospace;
 }

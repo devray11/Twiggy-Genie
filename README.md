@@ -1,9 +1,10 @@
 # Twiggy Genie
 
 Safe-commerce ordering demo with a FastAPI backend, a stdio MCP server, and a
-Vite + React + TypeScript frontend. Backend carts and orders are in-memory and
-are lost when the process restarts; this is a demo deployment, not durable
-production storage.
+Vite + React + TypeScript frontend. The backend persists carts, orders,
+double-confirmation tokens, idempotency responses, and audit events in SQLite.
+The default database is `backend/twiggy_genie.db`; set `DB_PATH` to use another
+file.
 
 ## Local setup
 
@@ -100,6 +101,13 @@ Set-Location frontend
 npx vercel --prod
 ```
 
+The completed frontend includes FU1–FU4 flows: city-adaptive discovery and
+media constraints, guarded chat and cart checkout, order/audit traceability,
+and the God Mode Eval Inspector with baseline gates, red-team probes, replayable
+injection presets, and stage-latency telemetry. The backend remains
+deterministic and safety-authoritative; optional AI reranking never bypasses
+the checked-in guardrails.
+
 Without `VITE_API_URL`, the frontend uses localhost in Vite development and
 same-origin API requests in production.
 
@@ -114,11 +122,16 @@ docker run --rm -p 8000:8000 twiggy-genie-api
 
 The container listens on `0.0.0.0` and uses the platform-provided `PORT` when
 available. Set `OPENAI_API_KEY` only if optional candidate reranking is wanted;
-the deterministic safety filters remain authoritative.
+the deterministic safety filters remain authoritative. SQLite state survives
+container restarts only when the database path is backed by persistent storage.
+For example, mount a volume at `/data` and set `DB_PATH=/data/twiggy_genie.db`.
+The root [`.dockerignore`](./.dockerignore) excludes local SQLite files,
+virtual environments, frontend files, and generated context artifacts from the
+build context.
 
 ## Context export
 
-[`Backend_Info.md`](./Backend_Info.md) is a generated backend/context snapshot:
-it intentionally omits `frontend/` and dataset contents. The frontend source of
+The generated backend/context snapshot is [`Backend_Info_4.md`](./Backend_Info_4.md).
+It intentionally omits `frontend/` and dataset contents. The frontend source of
 truth is the checked-in `frontend/` directory. The local
 `backend-extract-info.py` exporter is excluded from Git submissions.

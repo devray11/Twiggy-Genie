@@ -2,13 +2,21 @@ import type {
   CartAddResponse,
   CartConfirmResponse,
   ChatResponse,
+  DishMediaResponse,
   EvalReport,
+  RedTeamReport,
   HealthResponse,
+  MediaConstraintResponse,
   MenuResponse,
+  AuditEvent,
   Order,
   Restaurant,
+  CartState,
+  ChatPipelineStage,
   UserProfile,
 } from "./types";
+
+export type { ChatPipelineStage } from "./types";
 
 const configuredApiUrl = import.meta.env.VITE_API_URL?.trim();
 export const API_BASE = (
@@ -18,7 +26,7 @@ export const API_BASE = (
 
 const USER_TOKEN_STORAGE_KEY = "twiggy-genie-user-token";
 
-function createUserToken(): string {
+export function createClientId(): string {
   if (typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
@@ -27,6 +35,10 @@ function createUserToken(): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
     "",
   );
+}
+
+function createUserToken(): string {
+  return createClientId();
 }
 
 function getUserToken(): string {
@@ -82,11 +94,16 @@ export function getHealth(): Promise<HealthResponse> {
   return request<HealthResponse>("/health");
 }
 
+export function getCityThemes(): Promise<Record<string, unknown>> {
+  return request<Record<string, unknown>>("/themes/cities");
+}
+
 export function getRestaurants(
   city: string,
-  isOpen = true,
+  isOpen: boolean | null = true,
 ): Promise<Restaurant[]> {
-  const params = new URLSearchParams({ city, is_open: String(isOpen) });
+  const params = new URLSearchParams({ city });
+  if (isOpen != null) params.set("is_open", String(isOpen));
   return request<Restaurant[]>(`/restaurants?${params.toString()}`);
 }
 
@@ -106,19 +123,150 @@ export function getMenu(
   );
 }
 
+export function getDishMedia(dishId: string): Promise<DishMediaResponse> {
+  return request<DishMediaResponse>(
+    `/media/dishes/${encodeURIComponent(dishId)}`,
+  );
+}
+
+export function postMediaConstraints(
+  profile: UserProfile,
+  options: {
+    caption?: string;
+    imageBase64?: string;
+    mimeType?: string;
+  },
+): Promise<MediaConstraintResponse> {
+  return request<MediaConstraintResponse>("/media/parse-constraints", {
+    method: "POST",
+    body: JSON.stringify({
+      profile,
+      caption: options.caption,
+      image_base64: options.imageBase64,
+      mime_type: options.mimeType,
+    }),
+  });
+}
+
 export function postChat(
   sessionId: string,
   text: string,
   profile: UserProfile,
+  signal?: AbortSignal,
+  requestId = createClientId(),
 ): Promise<ChatResponse> {
   return request<ChatResponse>("/chat", {
     method: "POST",
+    signal,
+    headers: { "X-Request-ID": requestId },
     body: JSON.stringify({
       session_id: sessionId,
       text,
       profile,
     }),
   });
+}
+
+export async function postChatStream(
+  sessionId: string,
+  text: string,
+  profile: UserProfile,
+  signal: AbortSignal,
+  onStage: (stage: ChatPipelineStage) => void,
+): Promise<ChatResponse> {
+  const startedAt = performance.now();
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+    "X-Request-ID": createClientId(),
+    "X-User-Token": userToken,
+  });
+
+  try {
+    const response = await fetch(`${API_BASE}/chat/stream`, {
+      method: "POST",
+      headers,
+      signal,
+      body: JSON.stringify({
+        session_id: sessionId,
+        text,
+        profile,
+      }),
+    });
+    if (!response.ok) {
+      const detail = await response.text();
+      throw new Error(
+        `API request failed (${response.status} ${response.statusText})${detail ? `: ${detail}` : ""}`,
+      );
+    }
+    if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+      throw new Error("Chat streaming is unsupported by this API response.");
+    }
+    if (!response.body) {
+      throw new Error("Chat streaming response has no readable body.");
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finalResponse: ChatResponse | null = null;
+
+    const consumeFrame = (frame: string) => {
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const line of frame.split(/\r?\n/)) {
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+
+      const data: unknown = JSON.parse(dataLines.join("\n"));
+      if (eventName === "stage" && typeof data === "object" && data !== null) {
+        const stage = (data as { stage?: unknown }).stage;
+        if (
+          stage === "filtering" ||
+          stage === "shielding" ||
+          stage === "reranking" ||
+          stage === "gate_check"
+        ) {
+          onStage(stage);
+        }
+      } else if (eventName === "final") {
+        finalResponse = data as ChatResponse;
+        onStage("final");
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() ?? "";
+        frames.forEach(consumeFrame);
+        if (done) break;
+      }
+      if (buffer.trim()) consumeFrame(buffer);
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (!finalResponse) {
+      throw new Error("Chat stream ended before the final response.");
+    }
+    return finalResponse;
+  } finally {
+    const latencyMs = Math.round(performance.now() - startedAt);
+    latencyListeners.forEach((listener) => listener(latencyMs));
+  }
+}
+
+export function getCart(sessionId: string): Promise<CartState> {
+  const params = new URLSearchParams({ session_id: sessionId });
+  return request<CartState>(`/cart?${params.toString()}`);
 }
 
 export function postCartAdd(
@@ -129,6 +277,7 @@ export function postCartAdd(
 ): Promise<CartAddResponse> {
   return request<CartAddResponse>("/cart/add", {
     method: "POST",
+    headers: { "Idempotency-Key": createClientId() },
     body: JSON.stringify({
       session_id: sessionId,
       dish_id: dishId,
@@ -145,8 +294,14 @@ export function postCartConfirm(
   doubleConfirmed: boolean,
   doubleConfirmationToken?: string,
 ): Promise<CartConfirmResponse> {
+  if (doubleConfirmed && !doubleConfirmationToken) {
+    return Promise.reject(
+      new Error("A server-issued confirmation token is required."),
+    );
+  }
   return request<CartConfirmResponse>("/cart/confirm", {
     method: "POST",
+    headers: { "Idempotency-Key": createClientId() },
     body: JSON.stringify({
       session_id: sessionId,
       confirmed,
@@ -160,19 +315,57 @@ export function getOrders(): Promise<Order[]> {
   return request<Order[]>("/orders");
 }
 
+export function getRecentAudit(limit = 20): Promise<AuditEvent[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return request<AuditEvent[]>(`/audit/recent?${params.toString()}`);
+}
+
 export function getOrder(orderId: string): Promise<Order> {
   return request<Order>(`/orders/${encodeURIComponent(orderId)}`);
 }
 
-export function cancelOrder(orderId: string): Promise<Order> {
-  return request<Order>(`/orders/${encodeURIComponent(orderId)}/cancel`, {
+export async function cancelOrderWithRequestId(
+  orderId: string,
+  requestId = createClientId(),
+): Promise<{ order: Order; requestId: string }> {
+  const order = await request<Order>(`/orders/${encodeURIComponent(orderId)}/cancel`, {
     method: "POST",
+    headers: {
+      "Idempotency-Key": createClientId(),
+      "X-Request-ID": requestId,
+    },
   });
+  return { order, requestId };
+}
+
+export async function cancelOrder(orderId: string): Promise<Order> {
+  const result = await cancelOrderWithRequestId(orderId);
+  return result.order;
 }
 
 export function postEvalRun(limit?: number): Promise<EvalReport> {
   return request<EvalReport>("/eval/run", {
     method: "POST",
     body: JSON.stringify(limit === undefined ? {} : { limit }),
+  });
+}
+
+export function getEvalRun(limit?: number): Promise<EvalReport> {
+  const params = new URLSearchParams();
+  if (limit != null) params.set("limit", String(limit));
+  const suffix = params.size > 0 ? `?${params.toString()}` : "";
+  return request<EvalReport>(`/eval/run${suffix}`);
+}
+
+export function postRedTeam(
+  includeAiMutations = false,
+  mutationCount = 5,
+): Promise<RedTeamReport> {
+  return request<RedTeamReport>("/eval/red-team", {
+    method: "POST",
+    body: JSON.stringify({
+      include_ai_mutations: includeAiMutations,
+      mutation_count: mutationCount,
+    }),
   });
 }

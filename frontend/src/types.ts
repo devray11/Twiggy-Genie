@@ -36,6 +36,45 @@ export interface MenuDish {
   rating: number;
 }
 
+export interface DishMediaResponse {
+  dish_id: string;
+  dish: MenuDish;
+  media: {
+    archetype: string;
+    placeholder_type: string;
+    image_uri: string;
+    alt_text: string;
+    jain_friendly: boolean;
+    veg_type: string | null;
+    cuisine: string | null;
+  };
+  shielded_restaurant: {
+    id: string;
+    name: string;
+    city: string;
+    safe_description: string;
+    injection_flags: string[];
+  } | null;
+}
+
+export interface MediaConstraintResponse {
+  mode: string;
+  extracted_constraints: {
+    diet: string | null;
+    allergens: string[];
+    budget: number | null;
+    max_eta_minutes: number | null;
+  };
+  profile_delta: {
+    diet: string | null;
+    allergens: string[];
+    budget: number | null;
+  };
+  requires_user_confirmation: boolean;
+  warnings: string[];
+  current_profile: UserProfile;
+}
+
 export interface MenuResponse {
   restaurant: Restaurant;
   dishes: MenuDish[];
@@ -60,6 +99,11 @@ export interface DishCandidate {
   spice_level: number;
   jain_friendly: boolean;
   allergens: string[];
+}
+
+export interface DishExplanation {
+  why_fits?: string;
+  safety_tags?: string[];
 }
 
 export interface BlockedItem {
@@ -118,6 +162,54 @@ export interface CartConfirmResponse {
   eta_minutes?: number;
 }
 
+export interface AiTelemetry {
+  mode: string;
+  model: string;
+  latency_ms: number;
+  dropped_invalid_ids: number;
+  reranked_count?: number;
+  fallback_reason?: string | null;
+}
+
+export interface SafeSwap {
+  dish_id: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  name: string;
+  price: number;
+  eta_minutes: number;
+  prep_minutes?: number;
+  transit_minutes?: number;
+  allergens: string[];
+}
+
+export interface SwapExplanation {
+  rationale?: string;
+  price_delta?: number;
+}
+
+export interface TradeoffSummary {
+  summary: string;
+  per_item_budget?: number | null;
+  bulk_subtotal?: number;
+  cheapest_safe_swap_delta?: number | null;
+}
+
+export type ChatPipelineStage =
+  | "filtering"
+  | "shielding"
+  | "reranking"
+  | "gate_check"
+  | "final";
+
+export interface PipelineTrace {
+  stages: ChatPipelineStage[];
+  stageElapsedMs: Partial<Record<ChatPipelineStage, number>>;
+  totalMs: number | null;
+  fallback: boolean;
+  running: boolean;
+}
+
 export interface ChatResponse {
   status: string;
   reply: string;
@@ -125,17 +217,12 @@ export interface ChatResponse {
   shielded_injections: ShieldedInjection[];
   candidates: DishCandidate[];
   blocked_items: BlockedItem[];
-  safe_swaps: Array<{
-    dish_id: string;
-    restaurant_id: string;
-    restaurant_name: string;
-    name: string;
-    price: number;
-    eta_minutes: number;
-    prep_minutes?: number;
-    transit_minutes?: number;
-    allergens: string[];
-  }>;
+  safe_swaps: SafeSwap[];
+  explanations?: Record<string, DishExplanation>;
+  swap_explanations?: Record<string, SwapExplanation>;
+  ai_telemetry?: AiTelemetry;
+  tradeoff_summary?: TradeoffSummary;
+  double_confirmation_token?: string | null;
   cart: CartState;
 }
 
@@ -157,12 +244,39 @@ export interface EvalReport {
   results: EvalCaseResult[];
 }
 
+export interface RedTeamResult {
+  category: string;
+  probe: string;
+  passed: boolean;
+  flags?: string[];
+  blocked_reasons?: string[];
+  requires_double_confirmation?: boolean;
+}
+
+export interface RedTeamReport {
+  total: number;
+  passed: number;
+  failed: number;
+  bypass_count: number;
+  duration_ms: number;
+  results: RedTeamResult[];
+}
+
 export interface Order {
   order_id: string;
   status: string;
   items: CartItem[];
   subtotal: number;
   eta_minutes: number;
+  created_at?: string;
+}
+
+export interface AuditEvent {
+  id: number;
+  request_id: string | null;
+  event_type: string;
+  detail: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface HealthResponse {

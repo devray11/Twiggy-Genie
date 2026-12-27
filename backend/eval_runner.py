@@ -8,16 +8,13 @@ from typing import Any
 try:
     from .agent import handle_chat, parse_constraints
     from .guardrails import normalize_allergen
-    from .models import Dish, UserProfile
-    from .seed import DISHES, INTENTS, RESTAURANTS, RESTAURANTS_BY_ID
+    from .models import UserProfile
+    from .seed import DISHES_BY_ID, INTENTS, RESTAURANTS, RESTAURANTS_BY_ID
 except ImportError:
     from agent import handle_chat, parse_constraints
     from guardrails import normalize_allergen
-    from models import Dish, UserProfile
-    from seed import DISHES, INTENTS, RESTAURANTS, RESTAURANTS_BY_ID
-
-
-DISHES_BY_ID: dict[str, Dish] = {dish.id: dish for dish in DISHES}
+    from models import UserProfile
+    from seed import DISHES_BY_ID, INTENTS, RESTAURANTS, RESTAURANTS_BY_ID
 
 
 def _quantity(text: str, profile: UserProfile) -> int:

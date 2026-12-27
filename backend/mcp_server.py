@@ -11,6 +11,7 @@ Authentication failures return ``{"error": "unauthorized",
 
 import os
 import secrets
+import uuid
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -121,6 +122,7 @@ def add_to_cart(
     user_token: str = "anonymous",
     diet: str = "nonveg",
     allergens: list[str] | None = None,
+    request_id: str | None = None,
     api_key: str | None = None,
 ) -> dict[str, Any]:
     """Add a safe dish; errors: invalid_api_key, dish_not_found, dish_blocked,
@@ -175,6 +177,8 @@ def add_to_cart(
         quantity,
         diet,
         allergens or [],
+        owner_key=owner_key,
+        request_id=request_id or str(uuid.uuid4()),
     )
 
 
@@ -184,6 +188,7 @@ def confirm_order(
     confirmed: bool,
     user_token: str = "anonymous",
     double_confirmation_token: str | None = None,
+    request_id: str | None = None,
     api_key: str | None = None,
 ) -> dict[str, Any]:
     """Confirm a cart; errors/statuses: invalid_api_key, cart_empty,
@@ -200,6 +205,7 @@ def confirm_order(
         confirmed=confirmed,
         double_confirmation_token=double_confirmation_token,
         require_double_token=True,
+        request_id=request_id or str(uuid.uuid4()),
     )
 
 

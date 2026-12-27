@@ -19,3 +19,8 @@ dist/
 # Local-only context exporter
 /backend-extract-info.py
 /backend/backend-extract-info.py
+
+# SQLite persistence
+*.db
+*.db-wal
+*.db-shm

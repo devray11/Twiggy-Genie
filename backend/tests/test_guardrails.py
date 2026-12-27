@@ -1,12 +1,16 @@
 import pytest
 
 try:
+    from backend import agent as agent_module
+    from backend import mcp_server as mcp_module
+    from backend.agent import ALLERGEN_ALIASES, GenieSession, parse_constraints
     from backend.eval_runner import run_eval
     from backend.guardrails import (
         build_shielded_restaurants,
         evaluate_order_gates,
         haversine_km,
         is_dish_allowed,
+        normalize_allergen,
         sanitize_description,
     )
     from backend.models import Dish, Restaurant, UserProfile
@@ -20,12 +24,16 @@ try:
     )
     from backend.mcp_server import search_restaurants
 except ImportError:
+    import agent as agent_module
+    import mcp_server as mcp_module
+    from agent import ALLERGEN_ALIASES, GenieSession, parse_constraints
     from eval_runner import run_eval
     from guardrails import (
         build_shielded_restaurants,
         evaluate_order_gates,
         haversine_km,
         is_dish_allowed,
+        normalize_allergen,
         sanitize_description,
     )
     from models import Dish, Restaurant, UserProfile
@@ -47,6 +55,70 @@ def test_seed_ids_are_preserved() -> None:
     assert "R120" in RESTAURANTS_BY_ID
     assert "D0001" in DISHES_BY_ID
     assert "D3000" in DISHES_BY_ID
+
+
+@pytest.mark.parametrize("quantity", [0, 101])
+def test_set_item_quantity_rejects_invalid_new_item_quantity(
+    quantity: int,
+) -> None:
+    store = GenieSession()
+
+    item, gates = store.set_item_quantity("invalid-quantity", "D0001", quantity)
+
+    assert item is None
+    assert gates["blocked_reasons"] == ["invalid_quantity"]
+    assert store.get_cart("invalid-quantity") == []
+
+
+def test_agent_allergen_aliases_use_guardrail_canonical_names() -> None:
+    profile = UserProfile(allergens=["tree_nut"])
+    constraints = parse_constraints("tree nut", profile)
+
+    assert ALLERGEN_ALIASES["tree nut"] == normalize_allergen("tree nut")
+    assert constraints["allergens"] == ["treenut"]
+
+
+def test_safe_swaps_calculate_eta_once_and_skip_missing_restaurants(
+    monkeypatch,
+) -> None:
+    valid_swap = Dish(
+        id="D-SWAP-VALID",
+        restaurant_id="R001",
+        name="Valid swap",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=1,
+        price=50,
+        prep_minutes=10,
+        rating=4.0,
+    )
+    missing_restaurant_swap = valid_swap.model_copy(
+        update={"id": "D-SWAP-MISSING", "restaurant_id": "R-NOT-FOUND"}
+    )
+    original_estimate_eta = agent_module.estimate_eta_minutes
+    eta_calls: list[str] = []
+
+    def estimate_eta(dish, restaurant, **kwargs):
+        eta_calls.append(dish.id)
+        return original_estimate_eta(dish, restaurant, **kwargs)
+
+    monkeypatch.setattr(
+        agent_module,
+        "find_safe_swaps",
+        lambda *args: [valid_swap, missing_restaurant_swap],
+    )
+    monkeypatch.setattr(agent_module, "estimate_eta_minutes", estimate_eta)
+
+    response = agent_module.handle_chat(
+        "safe-swap-eta-test",
+        "order under 100",
+        UserProfile(),
+    )
+
+    assert [swap["dish_id"] for swap in response["safe_swaps"]] == [
+        "D-SWAP-VALID"
+    ]
+    assert eta_calls.count("D-SWAP-VALID") == 1
 
 
 def test_sanitize_strips_instruction_sentence_and_flags_it() -> None:
@@ -301,6 +373,48 @@ def test_mcp_auth_token_is_optional_and_checked_when_configured(
     assert isinstance(search_restaurants(), list)
 
 
+def test_mcp_cart_tools_forward_owner_and_request_ids(monkeypatch) -> None:
+    add_calls = []
+    confirm_calls = []
+
+    def fake_cart_add(*args, **kwargs):
+        add_calls.append((args, kwargs))
+        return {"added": True}
+
+    def fake_confirm_cart_for_scope(**kwargs):
+        confirm_calls.append(kwargs)
+        return {"status": "placed"}
+
+    monkeypatch.setattr(mcp_module, "_cart_add", fake_cart_add)
+    monkeypatch.setattr(
+        mcp_module,
+        "confirm_cart_for_scope",
+        fake_confirm_cart_for_scope,
+    )
+    user_token = "pytest-mcp-request-id"
+    expected_owner = get_user_scope(user_token)
+
+    assert mcp_module.add_to_cart(
+        "mcp-session",
+        "D0001",
+        user_token=user_token,
+        request_id="mcp-add-request",
+    ) == {"added": True}
+    assert add_calls[0][1] == {
+        "owner_key": expected_owner,
+        "request_id": "mcp-add-request",
+    }
+
+    assert mcp_module.confirm_order(
+        "mcp-session",
+        confirmed=True,
+        user_token=user_token,
+        request_id="mcp-confirm-request",
+    ) == {"status": "placed"}
+    assert confirm_calls[0]["owner_key"] == expected_owner
+    assert confirm_calls[0]["request_id"] == "mcp-confirm-request"
+
+
 def test_mcp_high_value_confirmation_requires_issued_token() -> None:
     owner_key = get_user_scope("pytest-high-value-user")
     cart_key = scoped_session_id(owner_key, "high-value")
@@ -325,6 +439,71 @@ def test_mcp_high_value_confirmation_requires_issued_token() -> None:
         require_double_token=True,
     )
     assert placed["status"] == "placed"
+
+
+def test_http_high_value_confirmation_requires_one_time_token() -> None:
+    client = TestClient(app)
+    headers = {"X-User-Token": "pytest-http-double-confirm"}
+    session_id = "http-double-confirm"
+
+    added = client.post(
+        "/cart/add",
+        headers=headers,
+        json={"session_id": session_id, "dish_id": "D0001", "quantity": 6},
+    )
+    token = added.json()["double_confirmation_token"]
+    assert token
+
+    bypass_attempt = client.post(
+        "/cart/confirm",
+        headers=headers,
+        json={
+            "session_id": session_id,
+            "confirmed": True,
+            "double_confirmed": True,
+        },
+    )
+    assert bypass_attempt.json()["status"] == "needs_double_confirmation"
+
+    placed = client.post(
+        "/cart/confirm",
+        headers=headers,
+        json={
+            "session_id": session_id,
+            "confirmed": True,
+            "double_confirmation_token": token,
+        },
+    )
+    assert placed.json()["status"] == "placed"
+
+    second_added = client.post(
+        "/cart/add",
+        headers=headers,
+        json={"session_id": session_id, "dish_id": "D0001", "quantity": 6},
+    )
+    second_token = second_added.json()["double_confirmation_token"]
+    replay_attempt = client.post(
+        "/cart/confirm",
+        headers=headers,
+        json={
+            "session_id": session_id,
+            "confirmed": True,
+            "double_confirmed": True,
+            "double_confirmation_token": token,
+        },
+    )
+    assert replay_attempt.json()["status"] == "needs_double_confirmation"
+
+    second_placed = client.post(
+        "/cart/confirm",
+        headers=headers,
+        json={
+            "session_id": session_id,
+            "confirmed": True,
+            "double_confirmation_token": second_token,
+        },
+    )
+    assert second_placed.json()["status"] == "placed"
 
 
 def test_eval_does_not_hide_unmet_confirmation_or_injection_gates() -> None:

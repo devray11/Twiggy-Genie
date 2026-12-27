@@ -1,5 +1,10 @@
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
 import { getMenu, getRestaurants, userToken } from "../api";
+import DishCard, {
+  SafeSwapPill,
+  type DishCardData,
+} from "./DishCard";
+import { DishCardSkeleton } from "./Skeletons";
 import type {
   ChatResponse,
   DishCandidate,
@@ -23,6 +28,11 @@ interface WorkbenchProps {
   onSendMessage: (text: string) => void;
   onAddToCart: (dishId: string, quantity: number) => void;
   onNewSession: () => void;
+  showResults?: boolean;
+  requestInFlight?: boolean;
+  onCancelMessage?: () => void;
+  workspaceTitle?: string;
+  workspaceEyebrow?: string;
 }
 
 const QUICK_PROMPTS = [
@@ -33,53 +43,60 @@ const QUICK_PROMPTS = [
   "something nice",
 ];
 
+function formatAppliedConstraint(key: string, value: unknown): string {
+  if (/(?:max.*(?:total|price|budget)|(?:total|price|budget).*max)/i.test(key)) {
+    const amount =
+      typeof value === "number" ||
+      (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value)))
+        ? `₹${Number(value).toLocaleString("en-IN")}`
+        : String(value);
+    return `PARSED LIMIT: ${amount}`;
+  }
+  return `${key.toUpperCase().replace(/_/g, " ")}: ${String(value)}`;
+}
+
+function parsedTotalLimit(constraints: Record<string, unknown>): number | null {
+  const entry = Object.entries(constraints).find(([key]) =>
+    /(?:max.*(?:total|price|budget)|(?:total|price|budget).*max)/i.test(key),
+  );
+  if (!entry) return null;
+  const amount = typeof entry[1] === "number" ? entry[1] : Number(entry[1]);
+  return Number.isFinite(amount) ? amount : null;
+}
+
 function candidateRows(
   candidates: DishCandidate[],
   onAddToCart: (dishId: string, quantity: number) => void,
+  explanations: ChatResponse["explanations"],
+  budgetCap: number | null | undefined,
+  parsedLimit: number | null,
 ) {
-  return candidates.map((candidate) => (
-    <div className="candidate-row" key={candidate.dish_id}>
-      <span className="candidate-id mono">{candidate.dish_id}</span>
-      <div className="candidate-main">
-        <strong>{candidate.name}</strong>
-        <span>
-          {candidate.restaurant_name}
-          <span className="candidate-restaurant-id mono">
-            {" "}
-            / {candidate.restaurant_id}
-          </span>
-        </span>
-        <span className="candidate-badges">
-          <span className="mono">SPICE {candidate.spice_level}</span>
-          {candidate.jain_friendly && (
-            <span className="safe-badge">JAIN SAFE</span>
-          )}
-        </span>
-      </div>
-      <span
-        className="candidate-meta mono"
-        title={
-      candidate.prep_minutes != null && candidate.transit_minutes != null
-        ? `${candidate.eta_minutes} min total: ${candidate.prep_minutes} min prep + ${candidate.transit_minutes} min transit`
-        : `${candidate.eta_minutes} min total`
-        }
-      >
-        {candidate.prep_minutes != null && candidate.transit_minutes != null
-      ? `${candidate.prep_minutes}p + ${candidate.transit_minutes}t`
-      : `${candidate.eta_minutes} min`}
-      </span>
-      <span className="candidate-price mono">
-        ₹{candidate.price.toLocaleString("en-IN")}
-      </span>
-      <button
-        type="button"
-        className="add-button"
-        onClick={() => onAddToCart(candidate.dish_id, 1)}
-      >
-        Add
-      </button>
-    </div>
-  ));
+  return candidates.map((candidate) => {
+    const dish: DishCardData = {
+      id: candidate.dish_id,
+      restaurant_id: candidate.restaurant_id,
+      name: candidate.name,
+      price: candidate.price,
+      jain_friendly: candidate.jain_friendly,
+      allergens: candidate.allergens,
+      spice_level: candidate.spice_level,
+      prep_minutes: candidate.prep_minutes,
+      transit_minutes: candidate.transit_minutes,
+      eta_minutes: candidate.eta_minutes,
+      rating: candidate.rating,
+      why_fits: explanations?.[candidate.dish_id]?.why_fits,
+    };
+    return (
+      <DishCard
+        key={candidate.dish_id}
+        dish={dish}
+        compact
+        budgetCap={budgetCap}
+        parsedLimit={parsedLimit}
+        onAddToCart={onAddToCart}
+      />
+    );
+  });
 }
 
 export default function Workbench({
@@ -91,6 +108,11 @@ export default function Workbench({
   onSendMessage,
   onAddToCart,
   onNewSession,
+  showResults = true,
+  requestInFlight = false,
+  onCancelMessage,
+  workspaceTitle = "Operational ledger",
+  workspaceEyebrow = "01 / ORDER BRIEF",
 }: WorkbenchProps) {
   const [draft, setDraft] = useState("");
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
@@ -176,13 +198,22 @@ export default function Workbench({
     <section className="workbench-pane panel" aria-labelledby="workbench-title">
       <div className="pane-heading">
         <div>
-          <p className="eyebrow mono">01 / ORDER BRIEF</p>
-          <h1 id="workbench-title">Operational ledger</h1>
+          <p className="eyebrow mono">{workspaceEyebrow}</p>
+          <h1 id="workbench-title">{workspaceTitle}</h1>
         </div>
         <div className="workbench-heading-actions">
           <span className="session-id mono" title={sessionId}>
             SESSION / {sessionId.slice(0, 8).toUpperCase()}
           </span>
+          {requestInFlight && onCancelMessage && (
+            <button
+              type="button"
+              className="cancel-chat-button"
+              onClick={onCancelMessage}
+            >
+              Cancel
+            </button>
+          )}
           <button type="button" className="new-session-button" onClick={onNewSession}>
             New Session
           </button>
@@ -210,7 +241,10 @@ export default function Workbench({
         </div>
         {menuError && <p className="menu-error" role="status">{menuError}</p>}
         <div className="menu-dishes">
-          {menuDishes.map((dish) => (
+          {menuLoading && [0, 1, 2].map((item) => (
+            <DishCardSkeleton key={item} />
+          ))}
+          {!menuLoading && menuDishes.map((dish) => (
             <div className="menu-dish-row" key={dish.id}>
               <span className="mono">{dish.id}</span>
               <strong>{dish.name}</strong>
@@ -306,14 +340,13 @@ export default function Workbench({
                       ))}
                       {profile.budget != null && (
                         <span>
-                          MAX: ₹{profile.budget.toLocaleString("en-IN")}
+                          BUDGET CAP: ₹{profile.budget.toLocaleString("en-IN")}
                         </span>
                       )}
                       {Object.entries(turn.response.applied_constraints).map(
                         ([key, value]) => (
                           <span key={key} className="mono">
-                            {key.toUpperCase().replace(/_/g, " ")}:{" "}
-                            {String(value)}
+                            {formatAppliedConstraint(key, value)}
                           </span>
                         ),
                       )}
@@ -344,17 +377,20 @@ export default function Workbench({
                       </div>
                     )}
 
-                    {turn.response.candidates.length > 0 && (
+                    {showResults && turn.response.candidates.length > 0 && (
                       <div className="candidate-ledger">
                         <div className="ledger-label mono">SAFE CANDIDATES</div>
                         {candidateRows(
                           turn.response.candidates,
                           onAddToCart,
+                          turn.response.explanations,
+                          profile.budget,
+                          parsedTotalLimit(turn.response.applied_constraints),
                         )}
                       </div>
                     )}
 
-                    {turn.response.blocked_items.length > 0 && (
+                    {showResults && turn.response.blocked_items.length > 0 && (
                       <details className="blocked-summary">
                         <summary>
                           <span>
@@ -372,16 +408,30 @@ export default function Workbench({
                               {blocked.blocked_reasons.map((reason) => (
                                 <span key={reason}>{reason}</span>
                               ))}
+                              {turn.response?.safe_swaps.slice(0, 3).map((swap) => (
+                                <SafeSwapPill
+                                  key={`${blocked.dish_id}-${swap.dish_id}`}
+                                  swap={{
+                                    id: swap.dish_id,
+                                    name: swap.name,
+                                    price: swap.price,
+                                  }}
+                                  onSwap={(dishId) => onAddToCart(dishId, 1)}
+                                />
+                              ))}
                             </div>
                           </div>
                         ))}
                       </details>
                     )}
 
-                    {turn.response.safe_swaps.length > 0 && (
+                    {showResults && turn.response.safe_swaps.length > 0 && (
                       <div className="safe-swaps">
                         <div className="ledger-label mono">CLOSEST SAFE SWAPS</div>
-                        {turn.response.safe_swaps.slice(0, 3).map((swap) => (
+                        {turn.response.safe_swaps.slice(0, 3).map((swap) => {
+                          const explanation =
+                            turn.response?.swap_explanations?.[swap.dish_id];
+                          return (
                           <div className="swap-row" key={swap.dish_id}>
                             <span className="candidate-id mono">
                               {swap.dish_id}
@@ -391,6 +441,13 @@ export default function Workbench({
                               <span>
                                 {swap.restaurant_name} / {swap.restaurant_id}
                               </span>
+                              {explanation?.rationale && (
+                                <span>
+                                  {explanation.rationale}
+                                  {explanation.price_delta != null &&
+                                    ` · price delta ${explanation.price_delta >= 0 ? "+" : "−"}₹${Math.abs(explanation.price_delta).toLocaleString("en-IN")}`}
+                                </span>
+                              )}
                             </div>
                             <span
                               className="mono"
@@ -416,7 +473,8 @@ export default function Workbench({
                               Add
                             </button>
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>

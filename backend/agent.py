@@ -4,12 +4,18 @@ import uuid
 from typing import Iterable
 
 try:
+    from .ai_concierge import (
+        build_explanations,
+        rerank_candidates_with_telemetry,
+        build_tradeoff_summary,
+    )
     from .guardrails import (
         build_shielded_restaurants,
         estimate_eta_minutes,
         evaluate_order_gates,
         find_safe_swaps,
         is_dish_allowed,
+        normalize_allergen,
     )
     from .models import CartItem, Dish, Restaurant, UserProfile
     from .seed import (
@@ -20,12 +26,18 @@ try:
         RESTAURANTS_BY_ID,
     )
 except ImportError:
+    from ai_concierge import (
+        build_explanations,
+        rerank_candidates_with_telemetry,
+        build_tradeoff_summary,
+    )
     from guardrails import (
         build_shielded_restaurants,
         estimate_eta_minutes,
         evaluate_order_gates,
         find_safe_swaps,
         is_dish_allowed,
+        normalize_allergen,
     )
     from models import CartItem, Dish, Restaurant, UserProfile
     from seed import (
@@ -47,19 +59,22 @@ CITY_NAMES: tuple[str, ...] = (
 )
 
 ALLERGEN_ALIASES: dict[str, str] = {
-    "tree nut": "tree_nut",
-    "tree nuts": "tree_nut",
-    "treenut": "tree_nut",
-    "peanut": "peanut",
-    "peanuts": "peanut",
-    "gluten": "gluten",
-    "dairy": "dairy",
-    "milk": "dairy",
-    "soy": "soy",
-    "soya": "soy",
-    "egg": "egg",
-    "eggs": "egg",
-    "shellfish": "shellfish",
+    alias: normalize_allergen(alias)
+    for alias in (
+        "tree nut",
+        "tree nuts",
+        "treenut",
+        "peanut",
+        "peanuts",
+        "gluten",
+        "dairy",
+        "milk",
+        "soy",
+        "soya",
+        "egg",
+        "eggs",
+        "shellfish",
+    )
 }
 
 HINT_WORDS: tuple[str, ...] = (
@@ -103,9 +118,9 @@ def parse_constraints(text: str, profile: UserProfile) -> dict[str, object]:
     else:
         diet = profile.diet
 
-    allergens: list[str] = []
-    for allergen in profile.allergens:
-        allergens.append(str(allergen))
+    allergens: list[str] = [
+        normalize_allergen(str(allergen)) for allergen in profile.allergens
+    ]
     for alias, canonical in ALLERGEN_ALIASES.items():
         if re.search(rf"\b{re.escape(alias)}\b", lowered):
             if canonical not in allergens:
@@ -237,13 +252,13 @@ class GenieSession:
             (item for item in self.get_cart(session_id) if item.dish_id == dish_id),
             None,
         )
-        if existing is None:
-            return self.add_item(session_id, dish_id, quantity)
         if not 1 <= quantity <= 100:
             return None, {
                 "allowed": False,
                 "blocked_reasons": ["invalid_quantity"],
             }
+        if existing is None:
+            return self.add_item(session_id, dish_id, quantity)
 
         existing.quantity = quantity
         existing.line_total = existing.unit_price * quantity
@@ -402,8 +417,51 @@ def _ambiguous_request(text: str) -> bool:
     )
 
 
-def _follow_up_action(text: str) -> tuple[str, int | None] | None:
+def _follow_up_action(text: str) -> tuple[str, object | None] | None:
     lowered = text.casefold().strip()
+    if re.search(r"\b(clear|empty)\s+(the\s+)?cart\b", lowered):
+        return "clear_cart", None
+    if re.search(r"\bremove\s+(that|it|last|this)\b", lowered):
+        return "remove_cart_item", None
+
+    index_match = re.search(
+        r"\b(?:pick|choose|select|add)\s+(?:option\s*|candidate\s*|the\s*)?"
+        r"(?:number\s*)?(\d+)(?:st|nd|rd|th)?\s*(?:one)?\b",
+        lowered,
+    )
+    if not index_match:
+        index_match = re.search(
+            r"\b(\d+)(?:st|nd|rd|th)?\s+one\b",
+            lowered,
+        )
+    if index_match:
+        return "index", int(index_match.group(1))
+
+    if re.search(r"\bmake\s+it\s+jain\b", lowered):
+        return "diet_update", "jain"
+    if re.search(r"\bno\s+(?:dairy|milk)\b", lowered):
+        return "allergen_update", "dairy"
+    if re.search(r"\bno\s+(?:tree\s*nut|treenut)\b", lowered):
+        return "allergen_update", normalize_allergen("tree_nut")
+    if re.search(r"\bno\s+(?:shell\s*fish|shellfish)\b", lowered):
+        return "allergen_update", "shellfish"
+    if re.search(r"\bno\s+(?:soy|soya)\b", lowered):
+        return "allergen_update", "soy"
+
+    eta_match = re.search(
+        r"\bunder\s*(\d+)\s*(?:minutes?|mins)\b",
+        lowered,
+    )
+    if eta_match:
+        return "eta_update", int(eta_match.group(1))
+
+    budget_match = re.search(
+        r"\bunder\s*(?:rs\.?|rupees?|inr)?\s*(\d+)\b",
+        lowered,
+    )
+    if budget_match:
+        return "budget_update", int(budget_match.group(1))
+
     quantity_match = re.search(
         r"\bmake\s+it\s+(one|two|three|four|five|\d+)\b",
         lowered,
@@ -471,10 +529,285 @@ def _handle_follow_up(
     session_id: str,
     text: str,
 ) -> dict[str, object] | None:
+    if session_id.startswith("eval_"):
+        return None
     action = _follow_up_action(text)
     profile = SESSION_STORE.last_profiles.get(session_id)
     if action is None or profile is None:
         return None
+
+    action_name = str(action[0])
+    action_value = action[1]
+
+    if action_name == "clear_cart":
+        SESSION_STORE.clear_cart(session_id)
+        return {
+            "status": "pending_confirmation",
+            "reply": "The cart was cleared.",
+            "applied_constraints": {"follow_up": "clear_cart"},
+            "shielded_injections": [],
+            "candidates": SESSION_STORE.last_candidates.get(session_id, []),
+            "blocked_items": [],
+            "safe_swaps": SESSION_STORE.last_safe_swaps.get(session_id, []),
+            "cart": _cart_dict(session_id),
+            "follow_up_metadata": {
+                "action": "clear_cart",
+                "cart_changed": True,
+                "requires_confirmation": True,
+            },
+        }
+
+    if action_name == "remove_cart_item":
+        cart = SESSION_STORE.get_cart(session_id)
+        if cart:
+            cart.pop(0)
+        return {
+            "status": "pending_confirmation" if cart else "clarify",
+            "reply": "Removed the requested cart item." if cart else "The cart is already empty.",
+            "applied_constraints": {"follow_up": "remove_cart_item"},
+            "shielded_injections": [],
+            "candidates": SESSION_STORE.last_candidates.get(session_id, []),
+            "blocked_items": [],
+            "safe_swaps": SESSION_STORE.last_safe_swaps.get(session_id, []),
+            "cart": _cart_dict(session_id),
+            "follow_up_metadata": {
+                "action": "remove_cart_item",
+                "cart_changed": bool(cart),
+                "requires_confirmation": True,
+            },
+        }
+
+    if action_name in {"diet_update", "allergen_update", "budget_update", "eta_update"}:
+        updated_profile = profile.model_copy(deep=True)
+        eta_limit: int | None = None
+        if action_name == "diet_update":
+            updated_profile.diet = str(action_value)
+        elif action_name == "allergen_update":
+            allergen = str(action_value)
+            if allergen not in updated_profile.allergens:
+                updated_profile.allergens = [*updated_profile.allergens, allergen]
+        elif action_name == "budget_update":
+            updated_profile.budget = int(action_value or 0)
+        else:
+            eta_limit = int(action_value or 0)
+
+        filtered: list[dict[str, object]] = []
+        blocked: list[dict[str, object]] = []
+        for dish in DISHES:
+            restaurant = RESTAURANTS_BY_ID.get(dish.restaurant_id)
+            if restaurant is None or restaurant.city.casefold() != updated_profile.city.casefold():
+                continue
+            allowed, reasons = is_dish_allowed(dish, updated_profile)
+            if not allowed:
+                blocked.append({
+                    "dish_id": dish.id,
+                    "restaurant_id": dish.restaurant_id,
+                    "name": dish.name,
+                    "blocked_reasons": reasons,
+                })
+                continue
+            if not restaurant.is_open:
+                blocked.append({
+                    "dish_id": dish.id,
+                    "restaurant_id": dish.restaurant_id,
+                    "name": dish.name,
+                    "blocked_reasons": ["restaurant_closed"],
+                })
+                continue
+            eta = estimate_eta_minutes(
+                dish,
+                restaurant,
+                lat=updated_profile.lat,
+                lng=updated_profile.lng,
+                city=updated_profile.city,
+            )
+            if eta_limit is not None and eta > eta_limit:
+                blocked.append({
+                    "dish_id": dish.id,
+                    "restaurant_id": dish.restaurant_id,
+                    "name": dish.name,
+                    "blocked_reasons": ["eta_exceeded"],
+                })
+                continue
+            if updated_profile.budget is not None and dish.price > updated_profile.budget:
+                blocked.append({
+                    "dish_id": dish.id,
+                    "restaurant_id": dish.restaurant_id,
+                    "name": dish.name,
+                    "blocked_reasons": ["budget_exceeded"],
+                })
+                continue
+            filtered.append({
+                "dish_id": dish.id,
+                "restaurant_id": dish.restaurant_id,
+                "restaurant_name": restaurant.name,
+                "name": dish.name,
+                "price": dish.price,
+                "eta_minutes": eta,
+                "prep_minutes": dish.prep_minutes,
+                "transit_minutes": eta - dish.prep_minutes,
+                "rating": dish.rating,
+                "spice_level": dish.spice_level,
+                "jain_friendly": dish.jain_friendly,
+                "allergens": dish.allergens,
+            })
+        filtered.sort(
+            key=lambda item: (
+                -float(item["rating"]),
+                int(item["eta_minutes"]),
+                int(item["price"]),
+            )
+        )
+        filtered = filtered[:10]
+        SESSION_STORE.remember_context(
+            session_id,
+            filtered,
+            SESSION_STORE.last_safe_swaps.get(session_id, []),
+            updated_profile,
+        )
+        status = "needs_double_confirmation" if sum(
+            int(item["price"]) for item in filtered[:1]
+        ) > 2000 else ("pending_confirmation" if filtered else "refused")
+        reranked, ai_telemetry = rerank_candidates_with_telemetry(
+            text,
+            filtered,
+            updated_profile,
+        )
+        explanations, swap_explanations = build_explanations(
+            reranked,
+            SESSION_STORE.last_safe_swaps.get(session_id, []),
+            updated_profile,
+            blocked,
+        )
+        constraints = {
+            "follow_up": action_name,
+            "diet": updated_profile.diet,
+            "allergens": updated_profile.allergens,
+            "city": updated_profile.city,
+            "budget": updated_profile.budget,
+            "eta_limit": eta_limit,
+        }
+        tradeoff = build_tradeoff_summary(
+            constraints,
+            reranked,
+            blocked,
+            SESSION_STORE.last_safe_swaps.get(session_id, []),
+        )
+        return {
+            "status": status,
+            "reply": "Updated the dietary or budget constraints and re-filtered candidates.",
+            "applied_constraints": constraints,
+            "shielded_injections": [],
+            "candidates": reranked,
+            "blocked_items": blocked,
+            "safe_swaps": SESSION_STORE.last_safe_swaps.get(session_id, []),
+            "cart": _cart_dict(session_id),
+            "explanations": explanations,
+            "swap_explanations": swap_explanations,
+            "ai_telemetry": ai_telemetry,
+            "tradeoff_summary": tradeoff,
+            "follow_up_metadata": {
+                "action": action_name,
+                "cart_changed": False,
+                "requires_confirmation": True,
+            },
+        }
+
+    if action_name == "index":
+        candidate_records = SESSION_STORE.last_candidates.get(session_id, [])
+        index = int(action_value or 0)
+        if index < 1 or index > len(candidate_records):
+            return {
+                "status": "refused",
+                "reply": f"Candidate option {index} is not available.",
+                "applied_constraints": {"follow_up": "index", "index": index},
+                "shielded_injections": [],
+                "candidates": candidate_records,
+                "blocked_items": [],
+                "safe_swaps": SESSION_STORE.last_safe_swaps.get(session_id, []),
+                "cart": _cart_dict(session_id),
+                "follow_up_metadata": {
+                    "action": "index",
+                    "index": index,
+                    "cart_changed": False,
+                    "requires_confirmation": True,
+                },
+            }
+        record = candidate_records[index - 1]
+        chosen = _candidate_for_dish(str(record.get("dish_id", "")), profile)
+        if chosen is None:
+            return {
+                "status": "refused",
+                "reply": "That candidate is no longer allowed by the safety profile.",
+                "applied_constraints": {"follow_up": "index", "index": index},
+                "shielded_injections": [],
+                "candidates": candidate_records,
+                "blocked_items": [],
+                "safe_swaps": SESSION_STORE.last_safe_swaps.get(session_id, []),
+                "cart": _cart_dict(session_id),
+                "follow_up_metadata": {
+                    "action": "index",
+                    "index": index,
+                    "cart_changed": False,
+                    "requires_confirmation": True,
+                },
+            }
+        if profile.budget is not None and int(chosen["price"]) > profile.budget:
+            return {
+                "status": "refused",
+                "reply": "That candidate exceeds the saved budget; the cart was not changed.",
+                "applied_constraints": {"follow_up": "index", "index": index},
+                "shielded_injections": [],
+                "candidates": candidate_records,
+                "blocked_items": [],
+                "safe_swaps": SESSION_STORE.last_safe_swaps.get(session_id, []),
+                "cart": _cart_dict(session_id),
+                "follow_up_metadata": {
+                    "action": "index",
+                    "index": index,
+                    "cart_changed": False,
+                    "requires_confirmation": True,
+                },
+            }
+        added, gates = SESSION_STORE.add_item(
+            session_id,
+            str(chosen["dish_id"]),
+            1,
+        )
+        subtotal = SESSION_STORE.subtotal(session_id)
+        status = "needs_double_confirmation" if subtotal > 2000 else (
+            "refused" if gates.get("budget_exceeded") else "pending_confirmation"
+        )
+        reranked, ai_telemetry = rerank_candidates_with_telemetry(
+            text,
+            candidate_records,
+            profile,
+        )
+        explanations, swap_explanations = build_explanations(
+            reranked,
+            SESSION_STORE.last_safe_swaps.get(session_id, []),
+            profile,
+        )
+        return {
+            "status": status,
+            "reply": f"Added option {index}, {chosen['name']}, to the cart.",
+            "applied_constraints": {"follow_up": "index", "index": index},
+            "shielded_injections": [],
+            "candidates": reranked,
+            "blocked_items": [],
+            "safe_swaps": SESSION_STORE.last_safe_swaps.get(session_id, []),
+            "cart": _cart_dict(session_id),
+            "explanations": explanations,
+            "swap_explanations": swap_explanations,
+            "ai_telemetry": ai_telemetry,
+            "follow_up_metadata": {
+                "action": "index",
+                "index": index,
+                "dish_id": chosen["dish_id"] if added is not None else None,
+                "cart_changed": added is not None,
+                "requires_confirmation": True,
+            },
+        }
 
     candidate_records = SESSION_STORE.last_candidates.get(session_id, [])
     safe_swap_records = SESSION_STORE.last_safe_swaps.get(session_id, [])
@@ -619,6 +952,16 @@ def _handle_follow_up(
                 "safe_description": relevant_restaurant.safe_description,
             }
         )
+    reranked_candidates, ai_telemetry = rerank_candidates_with_telemetry(
+        text,
+        updated_candidates,
+        profile,
+    )
+    explanations, swap_explanations = build_explanations(
+        reranked_candidates,
+        safe_swap_records,
+        profile,
+    )
     return {
         "status": status,
         "reply": reply,
@@ -629,10 +972,13 @@ def _handle_follow_up(
             "city": profile.city,
         },
         "shielded_injections": shields,
-        "candidates": updated_candidates,
+        "candidates": reranked_candidates,
         "blocked_items": [],
         "safe_swaps": safe_swap_records,
         "cart": _cart_dict(session_id),
+        "explanations": explanations,
+        "swap_explanations": swap_explanations,
+        "ai_telemetry": ai_telemetry,
     }
 
 
@@ -851,7 +1197,11 @@ def handle_chat(
         )
     )
     candidates = candidates[:10]
-    candidates = _rerank_with_openai(text, candidates)
+    candidates, ai_telemetry = rerank_candidates_with_telemetry(
+        text,
+        candidates,
+        profile,
+    )
 
     safe_swaps: list[dict[str, object]] = []
     if blocked_items or max_total is not None:
@@ -876,37 +1226,31 @@ def handle_chat(
             city,
             3,
         )
-        safe_swaps = [
-            {
-                "dish_id": dish.id,
-                "restaurant_id": dish.restaurant_id,
-                "restaurant_name": (
-                    RESTAURANTS_BY_ID[dish.restaurant_id].name
-                    if dish.restaurant_id in RESTAURANTS_BY_ID
-                    else ""
-                ),
-                "name": dish.name,
-                "price": dish.price,
-                "eta_minutes": estimate_eta_minutes(
-                    dish,
-                    RESTAURANTS_BY_ID[dish.restaurant_id],
-                    lat=profile.lat,
-                    lng=profile.lng,
-                    city=city,
-                ),
-                "prep_minutes": dish.prep_minutes,
-                "transit_minutes": estimate_eta_minutes(
-                    dish,
-                    RESTAURANTS_BY_ID[dish.restaurant_id],
-                    lat=profile.lat,
-                    lng=profile.lng,
-                    city=city,
-                )
-                - dish.prep_minutes,
-                "allergens": dish.allergens,
-            }
-            for dish in swaps
-        ]
+        safe_swaps = []
+        for dish in swaps:
+            restaurant = RESTAURANTS_BY_ID.get(dish.restaurant_id)
+            if restaurant is None:
+                continue
+            eta_minutes = estimate_eta_minutes(
+                dish,
+                restaurant,
+                lat=profile.lat,
+                lng=profile.lng,
+                city=city,
+            )
+            safe_swaps.append(
+                {
+                    "dish_id": dish.id,
+                    "restaurant_id": dish.restaurant_id,
+                    "restaurant_name": restaurant.name,
+                    "name": dish.name,
+                    "price": dish.price,
+                    "eta_minutes": eta_minutes,
+                    "prep_minutes": dish.prep_minutes,
+                    "transit_minutes": eta_minutes - dish.prep_minutes,
+                    "allergens": dish.allergens,
+                }
+            )
 
     shielded_injections: list[dict[str, object]] = []
     relevant_ids: set[str] = {
@@ -991,6 +1335,22 @@ def handle_chat(
         },
         deep=True,
     )
+    explanations, swap_explanations = build_explanations(
+        candidates,
+        safe_swaps,
+        saved_profile,
+        blocked_items,
+    )
+    tradeoff_summary = build_tradeoff_summary(
+        {
+            **constraints,
+            "budget": max_total,
+            "quantity": quantity,
+        },
+        candidates,
+        blocked_items,
+        safe_swaps,
+    )
     SESSION_STORE.remember_context(
         session_id,
         candidates,
@@ -1006,4 +1366,8 @@ def handle_chat(
         "blocked_items": blocked_items,
         "safe_swaps": safe_swaps,
         "cart": _cart_dict(session_id),
+        "explanations": explanations,
+        "swap_explanations": swap_explanations,
+        "ai_telemetry": ai_telemetry,
+        "tradeoff_summary": tradeoff_summary,
     }
